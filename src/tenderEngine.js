@@ -520,6 +520,29 @@ const STOPWORDS = new Set([
   'there', 'tell', 'me', 'give', 'show', 'details', 'please', 'required', 'require', 'has', 'have',
 ]);
 
+const QUERY_SYNONYMS = {
+  warranty: ['warranty', 'guarantee', 'defect', 'liability', 'replacement'],
+  penalty: ['penalty', 'liquidated', 'damages', 'deduction', 'forfeit'],
+  ld: ['liquidated', 'damages', 'penalty'],
+  prebid: ['pre-bid', 'pre bid', 'clarification', 'representation'],
+  meeting: ['pre-bid', 'meeting', 'conference'],
+  cancel: ['cancel', 'termination', 'terminate', 'annul'],
+  inspection: ['inspection', 'lab', 'test', 'testing', 'criteria', 'sample'],
+  insurance: ['insurance', 'indemnity', 'liability'],
+  gst: ['gst', 'gstin', 'tax'],
+  bank: ['bank', 'epbg', 'pbg', 'guarantee', 'cheque', 'eft'],
+  price: ['price', 'rate', 'amount', 'value', 'cost', 'l1'],
+  trader: ['trader', 'reseller', 'oem', 'manufacturer', 'excluded'],
+  eligible: ['eligibility', 'eligible', 'turnover', 'experience', 'mse', 'startup', 'oem'],
+};
+
+function cleanQaLine(line) {
+  return String(line || '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[•\-*]\s*/, '')
+    .trim();
+}
+
 /**
  * Pure client-side Q&A script engine that answers every aspect using structured fields + clause search.
  */
@@ -528,21 +551,46 @@ export function answerTenderQuestionClient(question, rawText, sections = []) {
   if (!q) return 'Please enter a question.';
   const qLower = q.toLowerCase();
 
+  const findSec = (id) => (sections || []).find((s) => s.id === id);
+
+  // 0. Executive Summary / Overview intent
+  if (/\b(summary|summarize|overview|what is this tender|what is this bid|explain this|brief|highlight)\b/.test(qLower)) {
+    const s1 = findSec('sec-01');
+    const s2 = findSec('sec-02');
+    const s4 = findSec('sec-04');
+    const lines = [];
+    if (s1?.overview) lines.push(s1.overview);
+    for (const r of s1?.rows || []) {
+      if (['Bid Number', 'Issuing Authority', 'Submission Deadline', 'Bid Validity'].includes(r.label)) {
+        lines.push(`${r.label}: ${r.value}`);
+      }
+    }
+    for (const r of s4?.rows || []) {
+      if (['EMD', 'ePBG / Performance Security', 'Estimated Value'].includes(r.label)) {
+        lines.push(`${r.label}: ${r.value}`);
+      }
+    }
+    if (s2?.alerts?.length) {
+      lines.push(`Key Red Flags (${s2.alerts.length}): ${s2.alerts.map((a) => a.title).join('; ')}`);
+    }
+    if (lines.length) return lines.join('\n');
+  }
+
   // 1. Check structured section rows/alerts/tables matching the question topic
   const directMatches = [];
   const topicKeywords = [
     { test: /\b(emd|earnest)\b/, labels: ['EMD'] },
     { test: /\b(epbg|pbg|performance\s*security|bank\s*guarantee)\b/, labels: ['ePBG / Performance Security'] },
-    { test: /\b(value|budget|estimated|cost|amount|price)\b/, labels: ['Estimated Value', 'Tender Fee', 'EMD'] },
+    { test: /\b(value|budget|estimated|cost|amount|price|fee)\b/, labels: ['Estimated Value', 'Tender Fee', 'EMD'] },
     { test: /\b(payment|pay|invoice)\b/, labels: ['Payment Terms'] },
-    { test: /\b(deadline|end\s*date|last\s*date|submit|submission|closing|date|opening|publish|validity)\b/, labels: ['Publishing Date', 'Submission Deadline', 'Opening Date', 'Bid Validity'] },
-    { test: /\b(turnover|revenue)\b/, labels: ['Turnover Requirements', 'OEM Average Turnover'] },
+    { test: /\b(deadline|end\s*date|last\s*date|submit|submission|closing|date|opening|publish|validity|valid)\b/, labels: ['Publishing Date', 'Submission Deadline', 'Opening Date', 'Bid Validity'] },
+    { test: /\b(turnover|revenue|eligib|qualify|who can)\b/, labels: ['Turnover Requirements', 'OEM Average Turnover', 'Experience Requirements', 'MSE Relaxation', 'Startup Relaxation'] },
     { test: /\b(experience|past\s*performance|years)\b/, labels: ['Experience Requirements'] },
-    { test: /\b(mse|msme|udyam)\b/, labels: ['MSE Relaxation', 'MSE Purchase Preference'] },
+    { test: /\b(mse|msme|udyam|trader|reseller)\b/, labels: ['MSE Relaxation', 'MSE Purchase Preference'] },
     { test: /\b(mii|make\s*in\s*india|local\s*content)\b/, labels: ['MII Purchase Preference'] },
     { test: /\b(startup)\b/, labels: ['Startup Relaxation'] },
     { test: /\b(reverse\s*auction|\bra\b|h1|evaluation|packet|bid\s*type)\b/, labels: ['Bid Type', 'Evaluation Method', 'Reverse Auction', 'Bid Mode & Evaluation'] },
-    { test: /\b(delivery|consignee|address|location|days|period|sla)\b/, labels: ['Location', 'Delivery Address', 'Delivery Period', 'Delivery / SLA'] },
+    { test: /\b(delivery|consignee|address|location|days|period|sla|where)\b/, labels: ['Location', 'Delivery Address', 'Delivery Period', 'Delivery / SLA'] },
     { test: /\b(quantity|qty|item|boq|category|product|service)\b/, labels: ['Project / Category', 'Total Quantity', 'Item / Service'] },
     { test: /\b(contact|email|phone|authority|ministry|department|buyer)\b/, labels: ['Issuing Authority', 'Contact Details'] },
     { test: /\b(standard|iso|bis|technical|spec|make|model|brand|oem)\b/, labels: ['Required Standards', 'Make / Model Restrictions', 'OEM Average Turnover'] },
@@ -563,37 +611,45 @@ export function answerTenderQuestionClient(question, rawText, sections = []) {
         directMatches.push(`${row.label}: ${row.value}`);
       }
     }
-    if (/\b(trap|risk|red\s*flag|contradiction|warning|reject)\b/.test(qLower) && Array.isArray(sec.alerts)) {
+    if (/\b(trap|risk|red\s*flag|contradiction|warning|reject|disqualif|trader|eligib|epbg|pbg)\b/.test(qLower) && Array.isArray(sec.alerts)) {
       for (const al of sec.alerts) {
         directMatches.push(`${al.title}: ${al.text}`);
       }
     }
-    if (/\b(atc|clause|condition|stamp|ip|option|seal|24\s*hour)\b/.test(qLower) && sec.id === 'sec-07' && Array.isArray(sec.bullets)) {
+    if (/\b(atc|clause|condition|stamp|ip|option|seal|24\s*hour|jurisdiction|ld|liquidated|lab)\b/.test(qLower) && sec.id === 'sec-07' && Array.isArray(sec.bullets)) {
       for (const b of sec.bullets) {
         directMatches.push(b);
       }
     }
-    if (/\b(document|checklist|certificate|upload|paper|pan|gst|iso|maf)\b/.test(qLower) && sec.id === 'sec-08' && Array.isArray(sec.tableRows)) {
+    if (/\b(document|checklist|certificate|upload|paper|pan|gst|iso|maf|udyam)\b/.test(qLower) && sec.id === 'sec-08' && Array.isArray(sec.tableRows)) {
       const docs = sec.tableRows.map((r) => `${r[0]} (${r[1]})`).join(', ');
       if (docs) directMatches.push(`Required Documents: ${docs}`);
     }
-    if (/\b(boq|item|schedule|consignee|qty|quantity)\b/.test(qLower) && sec.id === 'sec-03' && Array.isArray(sec.tableRows)) {
+    if (/\b(boq|item|schedule|consignee|qty|quantity|deliver)\b/.test(qLower) && sec.id === 'sec-03' && Array.isArray(sec.tableRows)) {
       for (const r of sec.tableRows.slice(0, 6)) {
         directMatches.push(`Item: ${r[0]} | Qty: ${r[1]} | Location: ${r[2]} | Delivery: ${r[3]}`);
       }
     }
   }
 
-  // 2. Full-text clause search over rawText
-  const tokens = qLower
+  // 2. Full-text clause search over rawText with synonym expansion & label-value pairing
+  const baseTokens = qLower
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
     .filter((w) => w.length >= 2 && !STOPWORDS.has(w));
 
+  const expandedTokens = new Set(baseTokens);
+  for (const tok of baseTokens) {
+    if (QUERY_SYNONYMS[tok]) {
+      QUERY_SYNONYMS[tok].forEach((syn) => expandedTokens.add(syn));
+    }
+  }
+  const searchTokens = [...expandedTokens];
+
   const rawLines = String(rawText || '')
     .split(/\n+/)
-    .map((l) => l.replace(/\s+/g, ' ').trim())
-    .filter((l) => l.length >= 12);
+    .map(cleanQaLine)
+    .filter((l) => l.length >= 4 && !/^GeM\s+Bid\s+Document/i.test(l));
 
   const scoredLines = [];
   for (let i = 0; i < rawLines.length; i++) {
@@ -601,28 +657,41 @@ export function answerTenderQuestionClient(question, rawText, sections = []) {
     const lineLower = line.toLowerCase();
     let score = 0;
 
-    for (const tok of tokens) {
+    for (const tok of searchTokens) {
       if (lineLower.includes(tok)) {
-        score += tok.length >= 5 ? 3 : 2;
+        const isBase = baseTokens.includes(tok);
+        score += (isBase ? 3 : 1.5) + (tok.length >= 6 ? 1 : 0);
       }
     }
-    if (tokens.length >= 2) {
-      const phrase = tokens.join(' ');
-      if (lineLower.includes(phrase)) score += 6;
+    if (baseTokens.length >= 2) {
+      const phrase = baseTokens.join(' ');
+      if (lineLower.includes(phrase)) score += 7;
     }
+
     if (score > 0) {
-      const contextSnippet = rawLines.slice(i, Math.min(rawLines.length, i + 2)).join(' ');
-      scoredLines.push({ score, text: contextSnippet.slice(0, 260) });
+      let snippet = line;
+      const nextLine = rawLines[i + 1] || '';
+      // Pair GeM "Label\nValue" lines cleanly
+      if (nextLine && line.length <= 55 && !/[.!?]$/.test(line) && nextLine.length <= 120) {
+        snippet = `${line.replace(/:$/, '')}: ${nextLine}`;
+      } else if (line.length < 140 && nextLine && nextLine.length >= 12) {
+        snippet = `${line} ${nextLine}`;
+      }
+      if (snippet.length > 320) {
+        snippet = `${snippet.slice(0, 317).replace(/\s+\S*$/, '')}...`;
+      }
+      scoredLines.push({ score, text: snippet });
     }
   }
 
   scoredLines.sort((a, b) => b.score - a.score);
+  const directLower = directMatches.map((d) => d.toLowerCase()).join(' ');
   const topExcerpts = [];
   const seenExcerpt = new Set();
   for (const item of scoredLines) {
     if (topExcerpts.length >= 3) break;
-    const key = item.text.slice(0, 60).toLowerCase();
-    if (!seenExcerpt.has(key)) {
+    const key = item.text.slice(0, 55).toLowerCase();
+    if (!seenExcerpt.has(key) && !directLower.includes(key)) {
       seenExcerpt.add(key);
       topExcerpts.push(item.text);
     }
@@ -630,15 +699,15 @@ export function answerTenderQuestionClient(question, rawText, sections = []) {
 
   const uniqueDirect = [...new Set(directMatches)];
   if (!uniqueDirect.length && !topExcerpts.length) {
-    return 'Not specified in the uploaded document for that query. Try asking with specific keywords from the tender (e.g., EMD, delivery, turnover, ATC, documents).';
+    return 'Not specified in the uploaded document for that query. Try asking about EMD, ePBG, delivery, turnover, ATC clauses, risks, or required documents.';
   }
 
   const parts = [];
   if (uniqueDirect.length) {
-    parts.push(uniqueDirect.slice(0, 6).join('\n'));
+    parts.push(uniqueDirect.slice(0, 8).join('\n'));
   }
   if (topExcerpts.length) {
-    parts.push(`Document excerpts:\n- ${topExcerpts.join('\n- ')}`);
+    parts.push(`Supporting clauses from document:\n- ${topExcerpts.join('\n- ')}`);
   }
   return parts.join('\n\n');
 }

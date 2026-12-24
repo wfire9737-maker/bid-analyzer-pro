@@ -415,10 +415,10 @@ export default function App() {
     }
   };
 
-  const handleAsk = async () => {
-    const q = question.trim();
+  const askWithPrompt = (promptText) => {
+    const q = (promptText ?? question).trim();
     if (!q || asking || !reportData) return;
-    setQuestion('');
+    if (!promptText) setQuestion('');
     setAsking(true);
     try {
       const answer = answerTenderQuestionClient(q, reportData._full_text_context || '', sections);
@@ -429,6 +429,8 @@ export default function App() {
       setAsking(false);
     }
   };
+
+  const handleAsk = () => askWithPrompt();
 
   const visibleSections = sections;
 
@@ -796,6 +798,25 @@ export default function App() {
               <ScrollReveal delay={80}>
                 <section className="ba-qa-panel" aria-label="Document questions">
                   <h3>Ask Questions About the Document</h3>
+                  <div className="ba-qa-chips">
+                    {[
+                      'Summarize this tender',
+                      'What is the EMD and ePBG?',
+                      'Who is eligible to apply?',
+                      'What documents are required?',
+                      'What are the risks and traps?',
+                      'What is the delivery period and BOQ?',
+                    ].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        className="ba-qa-chip"
+                        onClick={() => askWithPrompt(preset)}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
                   {qaHistory.length > 0 && (
                     <div className="ba-qa-list">
                       {qaHistory.map((item, idx) => (
