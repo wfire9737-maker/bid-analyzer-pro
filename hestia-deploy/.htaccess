@@ -1,0 +1,18 @@
+# Protect backend source, secrets, and deploy scripts if served directly by Apache
+Options -Indexes
+
+<FilesMatch "^(\.env.*|\.git.*|.*\.py|.*\.sh|.*\.txt|.*\.md|.*\.json|.*\.js|.*\.png)$">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteRule ^(hestia-deploy|src|public|node_modules|\.venv|\.git)(/|$) - [F,L]
+</IfModule>
+

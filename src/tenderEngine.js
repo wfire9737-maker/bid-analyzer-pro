@@ -1,0 +1,758 @@
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+const MISSING_VALUES = new Set(['', 'not specified in document', 'not specified', 'n/a', 'none', 'null', 'undefined']);
+
+function isMissing(val) {
+  if (val === null || val === undefined) return true;
+  if (Array.isArray(val)) return val.length === 0;
+  return MISSING_VALUES.has(String(val).trim().toLowerCase());
+}
+
+function ok(val) {
+  return !isMissing(val);
+}
+
+/**
+ * Extract readable text from a PDF or plain-text file completely on the user's device.
+ */
+export async function extractDocumentTextClient(file, onProgress) {
+  if (!file) throw new Error('No file selected.');
+  const name = (file.name || '').toLowerCase();
+  const isPdf = name.endsWith('.pdf') || file.type === 'application/pdf';
+
+  if (!isPdf) {
+    if (onProgress) onProgress(40);
+    const text = await file.text();
+    if (onProgress) onProgress(100);
+    return { text, pageCount: 1 };
+  }
+
+  if (onProgress) onProgress(8);
+  const buffer = await file.arrayBuffer();
+  if (onProgress) onProgress(15);
+
+  const loadingTask = pdfjsLib.getDocument({ data: buffer });
+  const pdf = await loadingTask.promise;
+  const totalPages = pdf.numPages || 1;
+  const pages = [];
+
+  for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+    const page = await pdf.getPage(pageNum);
+    const content = await page.getTextContent();
+    const rows = [];
+    let currentY = null;
+    let currentLine = [];
+
+    for (const item of content.items || []) {
+      const str = (item.str || '').replace(/\s+/g, ' ');
+      if (!str.trim()) continue;
+      const y = Array.isArray(item.transform) ? Math.round(item.transform[5]) : 0;
+      if (currentY === null || Math.abs(y - currentY) <= 3) {
+        currentLine.push(str.trim());
+        if (currentY === null) currentY = y;
+      } else {
+        if (currentLine.length) rows.push(currentLine.join(' '));
+        currentLine = [str.trim()];
+        currentY = y;
+      }
+    }
+    if (currentLine.length) rows.push(currentLine.join(' '));
+    pages.push(rows.join('\n'));
+
+    if (onProgress) {
+      const pct = 15 + Math.round((pageNum / totalPages) * 85);
+      onProgress(Math.min(100, pct));
+    }
+  }
+
+  return { text: pages.join('\n\n'), pageCount: totalPages };
+}
+
+/**
+ * Strip repetitive GeM bilingual headers/footers so regex & Q&A stay focused.
+ */
+export function preprocessTenderText(rawText) {
+  if (!rawText) return '';
+  let text = String(rawText).replace(/\r\n/g, '\n');
+  text = text.replace(/Bid Document\s*\n\s*Bid Details.*?(?=Bid End Date\/Time|$)/gis, (m) => m);
+  text = [...text]
+    .map((ch) => {
+      const code = ch.charCodeAt(0);
+      return code < 32 && ch !== '\n' && ch !== '\r' && ch !== '\t' ? ' ' : ch;
+    })
+    .join('');
+  text = text.replace(/[ \t]{2,}/g, ' ');
+  return text.trim();
+}
+
+function extractFirstMatch(text, patterns) {
+  for (const pat of patterns) {
+    const m = text.match(pat);
+    if (m && m[1]) {
+      const cleaned = m[1].replace(/\s+/g, ' ').trim();
+      if (cleaned && !MISSING_VALUES.has(cleaned.toLowerCase())) {
+        return cleaned;
+      }
+    }
+  }
+  return '';
+}
+
+function extractAllEmails(text) {
+  const matches = text.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
+  return [...new Set(matches)].slice(0, 4).join(', ');
+}
+
+export function detectContradictionsAndTraps(sourceText) {
+  const alerts = [];
+
+  if (/signature\s+and\s+seal\s+on\s+each\s+page|sign(?:ed)?\s*(?:&|and)\s*seal(?:ed)?\s+every\s+page/i.test(sourceText)) {
+    alerts.push({
+      level: 'danger',
+      title: 'Sign & Seal Every Page of Deliverables',
+      text: 'All pages of the specification/deliverables list must carry signature and seal or face rejection.',
+      page: 'Buyer ATC',
+    });
+  }
+
+  if (/non[\s-]*judicial\s*stamp\s*paper/i.test(sourceText)) {
+    alerts.push({
+      level: 'danger',
+      title: 'Non-Judicial Stamp Paper Required',
+      text: 'Non-blacklisting declaration must be executed on appropriate non-judicial stamp paper.',
+      page: 'Buyer ATC',
+    });
+  }
+
+  if (/with\s*in\s*24\s*hours/i.test(sourceText)) {
+    alerts.push({
+      level: 'danger',
+      title: '24-Hour Mobilization SLA',
+      text: 'Asset/service must be positioned within 24 hours of placing the order.',
+      page: 'Buyer ATC',
+    });
+  }
+
+  if (/same\s+IP\s*(?:address)?/i.test(sourceText)) {
+    alerts.push({
+      level: 'danger',
+      title: 'Same IP Bid Disqualification',
+      text: 'Bids submitted from the same IP address are liable for summary rejection.',
+      page: 'Buyer ATC',
+    });
+  }
+
+  if (/Traders\s+are\s+excluded/i.test(sourceText) && /MSE\s*Purchase\s*Preference\s*[:\s]+Yes/i.test(sourceText)) {
+    alerts.push({
+      level: 'warn',
+      title: 'Trader Exclusion on MSE Purchase Preference',
+      text: 'MSE L1+15% purchase preference applies to OEMs/manufacturers only; traders and resellers are excluded.',
+      page: 'MSE Clause',
+    });
+  }
+
+  if (/Buyer['’]s\s*Lab\s*will\s*be\s*the\s*Sole\s*Criteria/i.test(sourceText)) {
+    alerts.push({
+      level: 'warn',
+      title: 'Buyer Lab Sole Acceptance Criteria',
+      text: 'Material Test Certificate required; Buyer lab test results are sole criteria for acceptance.',
+      page: 'Buyer ATC',
+    });
+  }
+
+  if (/Bid\s*to\s*RA\s*enabled\s*[:\s]+Yes/i.test(sourceText)) {
+    const h1Rule = extractFirstMatch(sourceText, [/RA\s*Qualification\s*Rule\s*[:\s]+([^\n]+)/i]) || 'H1 Elimination';
+    alerts.push({
+      level: 'warn',
+      title: `Reverse Auction Enabled (${h1Rule})`,
+      text: 'Initial financial quote must survive Round-1 elimination to participate in Reverse Auction.',
+      page: 'Bid Details',
+    });
+  }
+
+  if (/ePBG\s*Required\s*[:\s]+No/i.test(sourceText) && /\b\d+(?:\.\d+)?%\s*(?:PBG|Performance\s+Bank\s+Guarantee|Performance\s+Security)/i.test(sourceText)) {
+    alerts.push({
+      level: 'warn',
+      title: 'ePBG vs ATC PBG Contradiction',
+      text: 'Bid Details list ePBG Required as No, but Buyer ATC references a Performance Security / PBG percentage.',
+      page: 'Financial / ATC',
+    });
+  }
+
+  return alerts;
+}
+
+/**
+ * Pure client-side deterministic script engine extracting all 8 tender sections.
+ */
+export function analyzeTenderClient(rawText) {
+  const sourceText = preprocessTenderText(rawText);
+
+  const tenderId = extractFirstMatch(sourceText, [
+    /\b(GEM\/\d{4}\/[A-Z]\/\d+)\b/i,
+    /Bid\s*Number\s*[:\s]+([A-Z0-9/\-_]+)/i,
+    /Tender\s*(?:ID|No\.?|Number)\s*[:\s]+([A-Z0-9/\-_]+)/i,
+  ]);
+
+  const publishingDate = extractFirstMatch(sourceText, [
+    /Dated\s*[:\s]+(\d{2}-\d{2}-\d{4})/i,
+    /Publishing\s*Date\s*[:\s]+([^\n]+)/i,
+  ]);
+
+  const submissionDeadline = extractFirstMatch(sourceText, [
+    /Bid\s*End\s*Date\/Time\s*[:\s\n]+(\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}:\d{2})/i,
+    /Submission\s*Deadline\s*[:\s]+([^\n]+)/i,
+  ]);
+
+  const openingDate = extractFirstMatch(sourceText, [
+    /Bid\s*Opening\s*Date\/Time\s*[:\s\n]+(\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}:\d{2})/i,
+    /Opening\s*Date\s*[:\s]+([^\n]+)/i,
+  ]);
+
+  const bidValidity = extractFirstMatch(sourceText, [
+    /Bid\s*Offer\s*Validity(?:\s*\(From\s*End\s*Date\))?\s*[:\s\n]+(\d+\s*Days?(?:\s*\([^)]*\))?)/i,
+    /Bid\s*Validity\s*[:\s]+([^\n]+)/i,
+  ]);
+
+  const category = extractFirstMatch(sourceText, [
+    /Item\s*Category\s*[:\s]+([^\n]+)/i,
+    /Category\s*[:\s]+([^\n]+)/i,
+  ]);
+
+  const quantity = extractFirstMatch(sourceText, [
+    /Total\s*Quantity\s*[:\s]+([^\n]+)/i,
+    /Quantity\s*[:\s]+(\d+(?:\.\d+)?(?:\s*[A-Za-z]+)?)/i,
+  ]);
+
+  const ministry = extractFirstMatch(sourceText, [/Ministry\/State\s*Name\s*[:\s]+([^\n]+)/i]);
+  const dept = extractFirstMatch(sourceText, [/Department\s*Name\s*[:\s]+([^\n]+)/i]);
+  const org = extractFirstMatch(sourceText, [/Organisation\s*Name\s*[:\s]+([^\n]+)/i]);
+  const authority = [org, dept, ministry].filter(Boolean).join(', ') || extractFirstMatch(sourceText, [/Issuing\s*Authority\s*[:\s]+([^\n]+)/i]);
+
+  const location = extractFirstMatch(sourceText, [
+    /Office\s*Name\s*[:\s]+([^\n]+)/i,
+    /Location\s*[:\s]+([^\n]+)/i,
+  ]) || (ministry || 'India');
+
+  const contact = extractAllEmails(sourceText) || extractFirstMatch(sourceText, [/Contact\s*Details\s*[:\s]+([^\n]+)/i]);
+
+  const bidType = extractFirstMatch(sourceText, [/Type\s*of\s*Bid\s*[:\s]+([^\n]+)/i]);
+  const evalMethod = extractFirstMatch(sourceText, [/Evaluation\s*Method\s*[:\s]+([^\n]+)/i]);
+  const reverseAuction = extractFirstMatch(sourceText, [/Bid\s*to\s*RA\s*enabled\s*[:\s]+([^\n]+)/i]);
+
+  const emd = extractFirstMatch(sourceText, [
+    /EMD\s*Amount\s*[:\s]+([^\n]+)/i,
+    /EMD\s*Required\s*[:\s]+([^\n]+)/i,
+  ]);
+  const epbg = extractFirstMatch(sourceText, [
+    /ePBG\s*Percentage\(?%?\)?\s*[:\s]+([^\n]+)/i,
+    /ePBG\s*Required\s*[:\s]+([^\n]+)/i,
+  ]);
+  const estValue = extractFirstMatch(sourceText, [/Estimated\s*Bid\s*Value\s*[:\s]+([^\n]+)/i]);
+  const tenderFee = extractFirstMatch(sourceText, [/Tender\s*Fee\s*[:\s]+([^\n]+)/i]);
+  const paymentTerms = extractFirstMatch(sourceText, [
+    /Payment\s*Terms\s*[:\s]+([^\n]+)/i,
+    /(100%\s*payment[^\n.]{0,120})/i,
+  ]);
+
+  const experienceReq = extractFirstMatch(sourceText, [
+    /Years\s*of\s*Past\s*Experience\s*Required[^:\n]*[:\s]+([^\n]+)/i,
+    /Past\s*Experience\s*[:\s]+([^\n]+)/i,
+  ]);
+  const turnoverReq = extractFirstMatch(sourceText, [
+    /Minimum\s*Average\s*Annual\s*Turnover[^:\n]*[:\s]+([^\n]+)/i,
+    /Annual\s*Turnover\s*[:\s]+([^\n]+)/i,
+  ]);
+  const oemTurnover = extractFirstMatch(sourceText, [
+    /OEM\s*Average\s*Turnover[^:\n]*[:\s]+([^\n]+)/i,
+  ]);
+  const mseRelax = extractFirstMatch(sourceText, [/MSE\s*Relaxation[^:\n]*[:\s]+([^\n]+)/i]);
+  const startupRelax = extractFirstMatch(sourceText, [/Startup\s*Relaxation[^:\n]*[:\s]+([^\n]+)/i]);
+  const msePref = extractFirstMatch(sourceText, [/MSE\s*Purchase\s*Preference\s*[:\s]+([^\n]+)/i]);
+  const miiPref = extractFirstMatch(sourceText, [/MII\s*Purchase\s*Preference\s*[:\s]+([^\n]+)/i]);
+
+  const deliveryPeriod = extractFirstMatch(sourceText, [
+    /Delivery\s*Period\s*[:\s]+([^\n]+)/i,
+    /Delivery\s*Days\s*\n[^\n]*\s(\d+)\s*$/im,
+  ]);
+  const deliveryAddr = extractFirstMatch(sourceText, [
+    /Consignee\/Reporting\s*Officer\s*[:\s]+([^\n]+)/i,
+    /Delivery\s*Address\s*[:\s]+([^\n]+)/i,
+  ]);
+
+  const requiredStandards = extractFirstMatch(sourceText, [
+    /Required\s*Standards\s*[:\s]+([^\n]+)/i,
+    /\b(IS\s*\d{3,5}(?::\d{4})?|ISO\s*\d{4,5})\b/i,
+  ]);
+  const makeModel = extractFirstMatch(sourceText, [/Make\s*\/?\s*Model\s*[:\s]+([^\n]+)/i]);
+  const arbitration = extractFirstMatch(sourceText, [/Arbitration\s*(?:Clause)?\s*[:\s]+([^\n]+)/i]);
+  const mediation = extractFirstMatch(sourceText, [/Mediation\s*(?:Clause)?\s*[:\s]+([^\n]+)/i]);
+
+  // BOQ / Consignees
+  const consigneeMatches = [...sourceText.matchAll(/^\s*(\d{1,3})\s+([A-Za-z][A-Za-z0-9\s,.\-/()]{3,60}?)\s+(\d+(?:\.\d+)?)\s+(\d{1,4})\s*$/gm)];
+  const boqRows = [];
+  if (ok(category)) {
+    const parts = category.split(/[,;]/).map((s) => s.trim()).filter(Boolean).slice(0, 15);
+    for (const part of parts) {
+      boqRows.push([
+        part,
+        parts.length === 1 && ok(quantity) ? quantity : '-',
+        ok(deliveryAddr) ? deliveryAddr : location,
+        ok(deliveryPeriod) ? deliveryPeriod : '-',
+      ]);
+    }
+  } else if (consigneeMatches.length) {
+    for (const m of consigneeMatches.slice(0, 15)) {
+      boqRows.push(['Tender Item / Service', m[3].trim(), m[2].trim(), `${m[4].trim()} Days`]);
+    }
+  }
+
+  // Buyer ATC clauses
+  const atcBullets = [];
+  const atcPatterns = [
+    [/OPTION\s+CLAUSE/i, 'Option Clause: Buyer reserves the right to increase/decrease ordered quantity (typically +/- 25%).'],
+    [/with\s*in\s*24\s*hours/i, '24-Hour Mobilization SLA: Asset/service must be positioned within 24 hours of order.'],
+    [/same\s+IP\s*(?:address)?/i, 'Same IP Restriction: Bids submitted from the same IP address are liable for rejection.'],
+    [/non[\s-]*judicial\s*stamp\s*paper/i, 'Non-Judicial Stamp Paper: Declarations/affidavits must be executed on non-judicial stamp paper.'],
+    [/10\s*(?::?00)?\s*am\s*to\s*4\s*(?::?00)?\s*pm/i, 'Delivery/Service Window: Restricted to 10:00 AM to 4:00 PM on working days.'],
+    [/Courts?\s+(?:at|of)\s+[A-Za-z]+|Jurisdiction\s*[:-]\s*[^\n]+/i, 'Jurisdiction Clause: Disputes subject to buyer-specified local court jurisdiction.'],
+    [/signature\s+and\s+seal\s+on\s+each\s+page|sign(?:ed)?\s*(?:&|and)\s*seal(?:ed)?\s+every\s+page/i, 'Sign & Seal Every Page: All pages of bid/specification documents must be signed and stamped.'],
+    [/Buyer['’]s\s*Lab\s*will\s*be\s*the\s*Sole\s*Criteria/i, 'Buyer Lab Sole Criteria: Buyer lab test results govern final material acceptance.'],
+    [/Liquidated\s+Damages|\bLD\s+clause\b/i, 'Liquidated Damages: Delay penalties apply per contract schedule.'],
+  ];
+  for (const [pat, summary] of atcPatterns) {
+    if (pat.test(sourceText)) atcBullets.push(summary);
+  }
+
+  const rejectionHits = [];
+  if (/signature\s+and\s+seal\s+on\s+each\s+page|sign(?:ed)?\s*(?:&|and)\s*seal(?:ed)?\s+every\s+page/i.test(sourceText)) {
+    rejectionHits.push('Unsigned/unsealed pages');
+  }
+  if (/same\s+IP\s*(?:address)?/i.test(sourceText)) {
+    rejectionHits.push('Same IP bid submission');
+  }
+
+  // Document checklist
+  const docRows = [];
+  const docPatterns = [
+    [/\bPAN\b|\bPAN\s+Card\b/i, 'PAN Card', 'Tax identity verification'],
+    [/\bGSTIN\b|\bGST\s+(?:Registration|Certificate)\b/i, 'GSTIN / GST Certificate', 'Tax registration compliance'],
+    [/Cancelled\s+Cheque/i, 'Cancelled Cheque', 'Bank account verification for payment'],
+    [/EFT\s+Mandate/i, 'EFT Mandate', 'Electronic funds transfer authorization'],
+    [/OEM\s+Authori[sz]ation|\bMAF\b/i, 'OEM Authorization (MAF)', 'Manufacturer authorization for bid'],
+    [/ISO\s*9001/i, 'ISO 9001 Certificate', 'Quality management system compliance'],
+    [/Make\s+in\s+India\s+(?:Certificate|Declaration)|Local\s+Content\s+(?:Certificate|Declaration)/i, 'Make in India (MII) Declaration', 'Local content preference eligibility'],
+    [/MSME\s+(?:Certificate|Registration)|Udyam\s+(?:Certificate|Registration)/i, 'MSME / Udyam Certificate', 'MSE relaxation & preference claim'],
+    [/Non[\s-]*Blacklisting/i, 'Non-Blacklisting Declaration', 'Bidder eligibility & debarment status'],
+    [/Product\s+Data\s*Sheet|Technical\s+Brochure|Catalogue/i, 'Product Data Sheet / Brochure', 'Technical specification verification'],
+    [/Audited\s+(?:Financial\s+Statements|Balance\s+Sheet)/i, 'Audited Financial Statements', 'Financial standing verification'],
+    [/Turnover\s+Certificate|CA\s+Certificate/i, 'Turnover / CA Certificate', 'Annual turnover eligibility proof'],
+    [/Bid\s+Security\s+Declaration/i, 'Bid Security Declaration', 'EMD exemption / bid commitment'],
+    [/Material\s+Test\s+Certificate/i, 'Material Test Certificate', 'Lab quality & material compliance'],
+  ];
+  for (const [pat, docName, purpose] of docPatterns) {
+    if (pat.test(sourceText)) {
+      docRows.push([docName, 'Mandatory', purpose]);
+    }
+  }
+
+  const cleanRows = (pairs) =>
+    pairs
+      .filter(([, v]) => ok(v))
+      .map(([label, value]) => ({ label, value: String(value).trim() }));
+
+  const sections = [];
+
+  // 1. Go / No-Go Snapshot & Timeline
+  const s1Rows = cleanRows([
+    ['Bid Number', tenderId],
+    ['Issuing Authority', authority],
+    ['Project / Category', category],
+    ['Location', location],
+    ['Bid Mode & Evaluation', [bidType, evalMethod].filter(ok).join(' | ')],
+    ['Publishing Date', publishingDate],
+    ['Submission Deadline', submissionDeadline],
+    ['Opening Date', openingDate],
+    ['Bid Validity', bidValidity],
+    ['Contact Details', contact],
+  ]);
+  const highlights = [
+    ok(tenderId) ? `Tender ${tenderId}${ok(authority) ? ` issued by ${authority}` : ''}` : null,
+    ok(submissionDeadline) ? `Submission closes on ${submissionDeadline}` : null,
+    ok(emd) ? `EMD: ${emd}${ok(epbg) ? ` | ePBG: ${epbg}` : ''}` : null,
+    ok(msePref) || ok(miiPref) ? `Preferences: ${[ok(msePref) ? `MSE (${msePref})` : '', ok(miiPref) ? `MII (${miiPref})` : ''].filter(Boolean).join(', ')}` : null,
+  ].filter(Boolean);
+
+  if (s1Rows.length) {
+    sections.push({
+      id: 'sec-01',
+      title: 'Executive Summary',
+      overview: ok(category) ? `Tender for ${category}${ok(quantity) ? ` (Qty: ${quantity})` : ''}.` : null,
+      rows: s1Rows,
+      bulletsTitle: highlights.length ? 'Key Highlights' : null,
+      bullets: highlights,
+    });
+  }
+
+  // 2. Contradictions, Traps & Red Flags
+  const alerts = detectContradictionsAndTraps(sourceText);
+  if (alerts.length) {
+    sections.push({
+      id: 'sec-02',
+      title: 'Contradictions, Traps & Red Flags',
+      alerts,
+    });
+  }
+
+  // 3. Unified Schedule / BOQ & Consignee Matrix
+  if (boqRows.length) {
+    sections.push({
+      id: 'sec-03',
+      title: 'Unified Schedule / BOQ & Consignee Matrix',
+      tableHeaders: ['Item / Service', 'Quantity', 'Consignee / Location', 'Delivery / SLA'],
+      tableRows: boqRows,
+    });
+  } else {
+    const s3Rows = cleanRows([
+      ['Total Quantity', quantity],
+      ['Delivery Address', deliveryAddr],
+      ['Delivery Period', deliveryPeriod],
+    ]);
+    if (s3Rows.length) {
+      sections.push({
+        id: 'sec-03',
+        title: 'Unified Schedule / BOQ & Consignee Matrix',
+        rows: s3Rows,
+      });
+    }
+  }
+
+  // 4. Financials, EMD / PBG & Payment Terms
+  const s4Rows = cleanRows([
+    ['EMD', emd],
+    ['ePBG / Performance Security', epbg],
+    ['Estimated Value', estValue],
+    ['Tender Fee', tenderFee],
+    ['Payment Terms', paymentTerms],
+  ]);
+  if (s4Rows.length) {
+    sections.push({
+      id: 'sec-04',
+      title: 'Financials, EMD / PBG & Payment Terms',
+      rows: s4Rows,
+    });
+  }
+
+  // 5. Eligibility, Relaxations & Purchase Preferences
+  const s5Rows = cleanRows([
+    ['Experience Requirements', experienceReq],
+    ['Turnover Requirements', turnoverReq],
+    ['OEM Average Turnover', oemTurnover],
+    ['MSE Relaxation', mseRelax],
+    ['Startup Relaxation', startupRelax],
+    ['MSE Purchase Preference', msePref],
+    ['MII Purchase Preference', miiPref],
+  ]);
+  if (s5Rows.length) {
+    sections.push({
+      id: 'sec-05',
+      title: 'Eligibility, Relaxations & Purchase Preferences',
+      rows: s5Rows,
+    });
+  }
+
+  // 6. Evaluation, Reverse Auction & Technical Standards
+  const s6Rows = cleanRows([
+    ['Bid Type', bidType],
+    ['Evaluation Method', evalMethod],
+    ['Reverse Auction', reverseAuction],
+    ['Required Standards', requiredStandards],
+    ['Make / Model Restrictions', makeModel],
+    ['Arbitration / Mediation', [ok(arbitration) ? `Arbitration: ${arbitration}` : '', ok(mediation) ? `Mediation: ${mediation}` : ''].filter(Boolean).join(' | ')],
+  ]);
+  if (s6Rows.length) {
+    sections.push({
+      id: 'sec-06',
+      title: 'Evaluation, Reverse Auction & Technical Standards',
+      rows: s6Rows,
+    });
+  }
+
+  // 7. Buyer-Added ATC (Custom Clauses Only)
+  const atcRows = cleanRows([
+    ['Document Rejection Conditions', rejectionHits.join('; ')],
+  ]);
+  if (atcBullets.length || atcRows.length) {
+    sections.push({
+      id: 'sec-07',
+      title: 'Buyer-Added ATC (Custom Clauses Only)',
+      rows: atcRows,
+      bulletsTitle: atcBullets.length ? 'Custom ATC Clauses' : null,
+      bullets: atcBullets,
+    });
+  }
+
+  // 8. Submission Document Checklist
+  if (docRows.length) {
+    sections.push({
+      id: 'sec-08',
+      title: 'Submission Document Checklist',
+      tableHeaders: ['Document / Certificate', 'Requirement', 'Notes / Purpose'],
+      tableRows: docRows,
+    });
+  }
+
+  return {
+    sections,
+    report: {
+      sections,
+      _full_text_context: sourceText,
+    },
+  };
+}
+
+const STOPWORDS = new Set([
+  'what', 'is', 'the', 'are', 'in', 'this', 'document', 'tender', 'bid', 'for', 'of', 'to', 'and', 'or',
+  'a', 'an', 'on', 'with', 'about', 'can', 'how', 'when', 'where', 'who', 'which', 'does', 'do', 'any',
+  'there', 'tell', 'me', 'give', 'show', 'details', 'please', 'required', 'require', 'has', 'have',
+]);
+
+/**
+ * Pure client-side Q&A script engine that answers every aspect using structured fields + clause search.
+ */
+export function answerTenderQuestionClient(question, rawText, sections = []) {
+  const q = String(question || '').trim();
+  if (!q) return 'Please enter a question.';
+  const qLower = q.toLowerCase();
+
+  // 1. Check structured section rows/alerts/tables matching the question topic
+  const directMatches = [];
+  const topicKeywords = [
+    { test: /\b(emd|earnest)\b/, labels: ['EMD'] },
+    { test: /\b(epbg|pbg|performance\s*security|bank\s*guarantee)\b/, labels: ['ePBG / Performance Security'] },
+    { test: /\b(value|budget|estimated|cost|amount|price)\b/, labels: ['Estimated Value', 'Tender Fee', 'EMD'] },
+    { test: /\b(payment|pay|invoice)\b/, labels: ['Payment Terms'] },
+    { test: /\b(deadline|end\s*date|last\s*date|submit|submission|closing|date|opening|publish|validity)\b/, labels: ['Publishing Date', 'Submission Deadline', 'Opening Date', 'Bid Validity'] },
+    { test: /\b(turnover|revenue)\b/, labels: ['Turnover Requirements', 'OEM Average Turnover'] },
+    { test: /\b(experience|past\s*performance|years)\b/, labels: ['Experience Requirements'] },
+    { test: /\b(mse|msme|udyam)\b/, labels: ['MSE Relaxation', 'MSE Purchase Preference'] },
+    { test: /\b(mii|make\s*in\s*india|local\s*content)\b/, labels: ['MII Purchase Preference'] },
+    { test: /\b(startup)\b/, labels: ['Startup Relaxation'] },
+    { test: /\b(reverse\s*auction|\bra\b|h1|evaluation|packet|bid\s*type)\b/, labels: ['Bid Type', 'Evaluation Method', 'Reverse Auction', 'Bid Mode & Evaluation'] },
+    { test: /\b(delivery|consignee|address|location|days|period|sla)\b/, labels: ['Location', 'Delivery Address', 'Delivery Period', 'Delivery / SLA'] },
+    { test: /\b(quantity|qty|item|boq|category|product|service)\b/, labels: ['Project / Category', 'Total Quantity', 'Item / Service'] },
+    { test: /\b(contact|email|phone|authority|ministry|department|buyer)\b/, labels: ['Issuing Authority', 'Contact Details'] },
+    { test: /\b(standard|iso|bis|technical|spec|make|model|brand|oem)\b/, labels: ['Required Standards', 'Make / Model Restrictions', 'OEM Average Turnover'] },
+    { test: /\b(arbitration|mediation|legal|court|jurisdiction)\b/, labels: ['Arbitration / Mediation'] },
+    { test: /\b(atc|clause|rejection|disqualif|trap|risk|red\s*flag|contradiction|warning)\b/, labels: ['Document Rejection Conditions'] },
+  ];
+
+  const wantedLabels = new Set();
+  for (const t of topicKeywords) {
+    if (t.test.test(qLower)) {
+      t.labels.forEach((l) => wantedLabels.add(l));
+    }
+  }
+
+  for (const sec of sections || []) {
+    for (const row of sec.rows || []) {
+      if (wantedLabels.has(row.label) || qLower.includes(row.label.toLowerCase())) {
+        directMatches.push(`${row.label}: ${row.value}`);
+      }
+    }
+    if (/\b(trap|risk|red\s*flag|contradiction|warning|reject)\b/.test(qLower) && Array.isArray(sec.alerts)) {
+      for (const al of sec.alerts) {
+        directMatches.push(`${al.title}: ${al.text}`);
+      }
+    }
+    if (/\b(atc|clause|condition|stamp|ip|option|seal|24\s*hour)\b/.test(qLower) && sec.id === 'sec-07' && Array.isArray(sec.bullets)) {
+      for (const b of sec.bullets) {
+        directMatches.push(b);
+      }
+    }
+    if (/\b(document|checklist|certificate|upload|paper|pan|gst|iso|maf)\b/.test(qLower) && sec.id === 'sec-08' && Array.isArray(sec.tableRows)) {
+      const docs = sec.tableRows.map((r) => `${r[0]} (${r[1]})`).join(', ');
+      if (docs) directMatches.push(`Required Documents: ${docs}`);
+    }
+    if (/\b(boq|item|schedule|consignee|qty|quantity)\b/.test(qLower) && sec.id === 'sec-03' && Array.isArray(sec.tableRows)) {
+      for (const r of sec.tableRows.slice(0, 6)) {
+        directMatches.push(`Item: ${r[0]} | Qty: ${r[1]} | Location: ${r[2]} | Delivery: ${r[3]}`);
+      }
+    }
+  }
+
+  // 2. Full-text clause search over rawText
+  const tokens = qLower
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !STOPWORDS.has(w));
+
+  const rawLines = String(rawText || '')
+    .split(/\n+/)
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter((l) => l.length >= 12);
+
+  const scoredLines = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    const lineLower = line.toLowerCase();
+    let score = 0;
+
+    for (const tok of tokens) {
+      if (lineLower.includes(tok)) {
+        score += tok.length >= 5 ? 3 : 2;
+      }
+    }
+    if (tokens.length >= 2) {
+      const phrase = tokens.join(' ');
+      if (lineLower.includes(phrase)) score += 6;
+    }
+    if (score > 0) {
+      const contextSnippet = rawLines.slice(i, Math.min(rawLines.length, i + 2)).join(' ');
+      scoredLines.push({ score, text: contextSnippet.slice(0, 260) });
+    }
+  }
+
+  scoredLines.sort((a, b) => b.score - a.score);
+  const topExcerpts = [];
+  const seenExcerpt = new Set();
+  for (const item of scoredLines) {
+    if (topExcerpts.length >= 3) break;
+    const key = item.text.slice(0, 60).toLowerCase();
+    if (!seenExcerpt.has(key)) {
+      seenExcerpt.add(key);
+      topExcerpts.push(item.text);
+    }
+  }
+
+  const uniqueDirect = [...new Set(directMatches)];
+  if (!uniqueDirect.length && !topExcerpts.length) {
+    return 'Not specified in the uploaded document for that query. Try asking with specific keywords from the tender (e.g., EMD, delivery, turnover, ATC, documents).';
+  }
+
+  const parts = [];
+  if (uniqueDirect.length) {
+    parts.push(uniqueDirect.slice(0, 6).join('\n'));
+  }
+  if (topExcerpts.length) {
+    parts.push(`Document excerpts:\n- ${topExcerpts.join('\n- ')}`);
+  }
+  return parts.join('\n\n');
+}
+
+
+const LANGUAGE_CODES = {
+  afrikaans: 'af', albanian: 'sq', amharic: 'am', arabic: 'ar', armenian: 'hy', azerbaijani: 'az',
+  basque: 'eu', belarusian: 'be', bengali: 'bn', bosnian: 'bs', bulgarian: 'bg', catalan: 'ca',
+  cebuano: 'ceb', 'chinese (simplified)': 'zh-CN', 'chinese (traditional)': 'zh-TW', corsican: 'co',
+  croatian: 'hr', czech: 'cs', danish: 'da', dutch: 'nl', english: 'en', esperanto: 'eo',
+  estonian: 'et', finnish: 'fi', french: 'fr', frisian: 'fy', galician: 'gl', georgian: 'ka',
+  german: 'de', greek: 'el', gujarati: 'gu', 'haitian creole': 'ht', hausa: 'ha', hawaiian: 'haw',
+  hebrew: 'iw', hindi: 'hi', hmong: 'hmn', hungarian: 'hu', icelandic: 'is', igbo: 'ig',
+  indonesian: 'id', irish: 'ga', italian: 'it', japanese: 'ja', javanese: 'jw', kannada: 'kn',
+  kazakh: 'kk', khmer: 'km', kinyarwanda: 'rw', korean: 'ko', kurdish: 'ku', kyrgyz: 'ky',
+  lao: 'lo', latin: 'la', latvian: 'lv', lithuanian: 'lt', luxembourgish: 'lb', macedonian: 'mk',
+  malagasy: 'mg', malay: 'ms', malayalam: 'ml', maltese: 'mt', maori: 'mi', marathi: 'mr',
+  mongolian: 'mn', 'myanmar (burmese)': 'my', nepali: 'ne', norwegian: 'no', 'odia (oriya)': 'or',
+  pashto: 'ps', persian: 'fa', polish: 'pl', portuguese: 'pt', punjabi: 'pa', romanian: 'ro',
+  russian: 'ru', samoan: 'sm', 'scots gaelic': 'gd', serbian: 'sr', sesotho: 'st', shona: 'sn',
+  sindhi: 'sd', 'sinhala (sinhalese)': 'si', slovak: 'sk', slovenian: 'sl', somali: 'so',
+  spanish: 'es', sundanese: 'su', swahili: 'sw', swedish: 'sv', 'tagalog (filipino)': 'tl',
+  tajik: 'tg', tamil: 'ta', tatar: 'tt', telugu: 'te', thai: 'th', turkish: 'tr', turkmen: 'tk',
+  ukrainian: 'uk', urdu: 'ur', uyghur: 'ug', uzbek: 'uz', vietnamese: 'vi', welsh: 'cy',
+  xhosa: 'xh', yiddish: 'yi', yoruba: 'yo', zulu: 'zu',
+};
+
+async function translateBatchClient(strings, targetCode) {
+  const results = new Map();
+  const SEP = '\n@@@\n';
+  let batch = [];
+  let batchLen = 0;
+
+  const flush = async (items) => {
+    if (!items.length) return;
+    const joined = items.join(SEP);
+    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=${encodeURIComponent(targetCode)}&dt=t&q=${encodeURIComponent(joined)}`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('Client translation service unavailable');
+    const data = await res.json();
+    const translatedFull = Array.isArray(data?.[0]) ? data[0].map((part) => part?.[0] || '').join('') : '';
+    const parts = translatedFull.split(/\s*@@@\s*/);
+    if (parts.length === items.length) {
+      items.forEach((orig, idx) => results.set(orig, (parts[idx] || orig).trim()));
+    } else {
+      for (const item of items) {
+        const singleUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=${encodeURIComponent(targetCode)}&dt=t&q=${encodeURIComponent(item)}`;
+        const r = await fetch(singleUrl);
+        if (r.ok) {
+          const d = await r.json();
+          const txt = Array.isArray(d?.[0]) ? d[0].map((p) => p?.[0] || '').join('') : item;
+          results.set(item, txt.trim() || item);
+        } else {
+          results.set(item, item);
+        }
+      }
+    }
+  };
+
+  for (const s of strings) {
+    if (batchLen + s.length > 1400 && batch.length) {
+      await flush(batch);
+      batch = [];
+      batchLen = 0;
+    }
+    batch.push(s);
+    batchLen += s.length + SEP.length;
+  }
+  await flush(batch);
+  return results;
+}
+
+/**
+ * Translate all 8 report sections client-side across all 109 supported languages.
+ */
+export async function translateSectionsClient(sections, targetLang) {
+  const code = LANGUAGE_CODES[String(targetLang || '').trim().toLowerCase()] || 'hi';
+  if (code === 'en') return sections;
+
+  const uniqueStrings = new Set();
+  const collect = (v) => {
+    if (typeof v === 'string' && v.trim()) uniqueStrings.add(v.trim());
+  };
+
+  for (const sec of sections || []) {
+    collect(sec.title);
+    collect(sec.overview);
+    collect(sec.bulletsTitle);
+    (sec.bullets || []).forEach(collect);
+    (sec.rows || []).forEach((r) => {
+      collect(r.label);
+      collect(r.value);
+    });
+    (sec.alerts || []).forEach((al) => {
+      collect(al.title);
+      collect(al.text);
+      collect(al.page);
+    });
+    (sec.tableHeaders || []).forEach(collect);
+    (sec.tableRows || []).forEach((row) => row.forEach(collect));
+  }
+
+  const map = await translateBatchClient([...uniqueStrings], code);
+  const tr = (v) => (typeof v === 'string' && v.trim() ? map.get(v.trim()) || v : v);
+
+  return (sections || []).map((sec) => ({
+    ...sec,
+    title: tr(sec.title),
+    overview: tr(sec.overview),
+    bulletsTitle: tr(sec.bulletsTitle),
+    bullets: (sec.bullets || []).map(tr),
+    rows: (sec.rows || []).map((r) => ({ ...r, label: tr(r.label), value: tr(r.value) })),
+    alerts: (sec.alerts || []).map((al) => ({ ...al, title: tr(al.title), text: tr(al.text), page: tr(al.page) })),
+    tableHeaders: (sec.tableHeaders || []).map(tr),
+    tableRows: (sec.tableRows || []).map((row) => row.map(tr)),
+  }));
+}
