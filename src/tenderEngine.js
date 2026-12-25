@@ -68,15 +68,19 @@ export async function extractDocumentTextClient(file, onProgress) {
     }
   }
 
-  return { text: pages.join('\n\n'), pageCount: totalPages };
+  return {
+    text: pages.map((p, idx) => `[[PAGE:${idx + 1}]]\n${p}`).join('\n\n'),
+    pageCount: totalPages,
+  };
 }
 
 /**
- * Strip repetitive GeM bilingual headers/footers so regex & Q&A stay focused.
+ * Strip repetitive GeM bilingual headers/footers and page markers so regex stays clean.
  */
 export function preprocessTenderText(rawText) {
   if (!rawText) return '';
   let text = String(rawText).replace(/\r\n/g, '\n');
+  text = text.replace(/^\s*\[\[PAGE:\d+\]\]\s*$/gm, '');
   text = text.replace(/Bid Document\s*\n\s*Bid Details.*?(?=Bid End Date\/Time|$)/gis, (m) => m);
   text = [...text]
     .map((ch) => {
@@ -509,7 +513,7 @@ export function analyzeTenderClient(rawText) {
     sections,
     report: {
       sections,
-      _full_text_context: sourceText,
+      _full_text_context: rawText,
     },
   };
 }
@@ -543,8 +547,212 @@ function cleanQaLine(line) {
     .trim();
 }
 
+function normalizeToken(word) {
+  const w = String(word || '').toLowerCase().trim();
+  if (w.length <= 3) return w;
+  if (w.endsWith('ies') && w.length >= 5) return `${w.slice(0, -3)}y`;
+  if (w.endsWith('tion') && w.length >= 7) return w.slice(0, -4);
+  if (w.endsWith('ment') && w.length >= 7) return w.slice(0, -4);
+  if (w.endsWith('ing') && w.length >= 6) return w.slice(0, -3);
+  if (w.endsWith('ed') && w.length >= 5) return w.slice(0, -2);
+  if (w.endsWith('es') && w.length >= 5 && /(ch|sh|x|s|z)es$/.test(w)) return w.slice(0, -2);
+  if (w.endsWith('s') && w.length >= 4 && !w.endsWith('ss')) return w.slice(0, -1);
+  return w;
+}
+
+function tokenizeQa(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s/-]/g, ' ')
+    .split(/\s+/)
+    .map((w) => w.replace(/^[-/]+|[-/]+$/g, ''))
+    .filter((w) => w.length >= 2 && !STOPWORDS.has(w))
+    .map(normalizeToken);
+}
+
+function isFuzzyMatch(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (Math.min(a.length, b.length) < 5) return false;
+  const maxDist = Math.min(a.length, b.length) >= 8 ? 2 : 1;
+  if (Math.abs(a.length - b.length) > maxDist) return false;
+  // Bounded Levenshtein distance
+  const m = a.length;
+  const n = b.length;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const curr = [i];
+    let rowMin = i;
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      const val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return false;
+    prev = curr;
+  }
+  return prev[n] <= maxDist;
+}
+
+const HEADING_PATTERNS = [
+  /^Bid\s+Details$/i,
+  /^EMD\s+Detail$/i,
+  /^ePBG\s+Detail$/i,
+  /^MSE\s+Purchase\s+Preference$/i,
+  /^MII\s+Purchase\s+Preference$/i,
+  /^Splitting$/i,
+  /^Consignees\/Reporting\s+Officer/i,
+  /^Buyer\s+Added\s+Bid\s+Specific\s+ATC/i,
+  /^Generic$/i,
+  /^Scope\s+of\s+Work/i,
+  /^Payment\s+Terms/i,
+  /^Service\s+Level\s+Agreement/i,
+  /^Terms\s+and\s+Conditions/i,
+  /^Disclaimer$/i,
+];
+
+function detectHeading(line) {
+  if (!line || line.length > 70) return null;
+  for (const pat of HEADING_PATTERNS) {
+    if (pat.test(line)) return line.replace(/:$/, '').trim();
+  }
+  if (/^[A-Z][A-Za-z0-9\s/&()-]{2,48}:$/.test(line) && line.split(/\s+/).length <= 7) {
+    return line.replace(/:$/, '').trim();
+  }
+  return null;
+}
+
+function buildQaChunks(rawText) {
+  const lines = String(rawText || '').replace(/\r\n/g, '\n').split(/\n+/);
+  const chunks = [];
+  let currentPage = null;
+  let currentHeading = '';
+  let i = 0;
+
+  while (i < lines.length) {
+    const raw = lines[i].trim();
+    const pageMatch = raw.match(/^\[\[PAGE:(\d+)\]\]$/);
+    if (pageMatch) {
+      currentPage = Number(pageMatch[1]);
+      i += 1;
+      continue;
+    }
+
+    const line = cleanQaLine(raw);
+    if (line.length < 4 || /^GeM\s+Bid\s+Document/i.test(line)) {
+      i += 1;
+      continue;
+    }
+
+    const heading = detectHeading(line);
+    if (heading) {
+      currentHeading = heading;
+      i += 1;
+      continue;
+    }
+
+    let text = line;
+    const nextRaw = (lines[i + 1] || '').trim();
+    const nextIsPage = /^\[\[PAGE:\d+\]\]$/.test(nextRaw);
+    const nextLine = nextIsPage ? '' : cleanQaLine(nextRaw);
+
+    if (nextLine && !detectHeading(nextLine)) {
+      if (line.length <= 55 && !/[.!?]$/.test(line) && nextLine.length <= 140) {
+        text = `${line.replace(/:$/, '')}: ${nextLine}`;
+        i += 2;
+      } else if (line.length < 130 && nextLine.length >= 12 && line.length + nextLine.length <= 320) {
+        text = `${line} ${nextLine}`;
+        i += 2;
+      } else {
+        i += 1;
+      }
+    } else {
+      i += 1;
+    }
+
+    if (text.length > 340) {
+      text = `${text.slice(0, 337).replace(/\s+\S*$/, '')}...`;
+    }
+
+    const tokens = tokenizeQa(`${currentHeading} ${text}`);
+    const tf = new Map();
+    for (const tok of tokens) {
+      tf.set(tok, (tf.get(tok) || 0) + 1);
+    }
+
+    chunks.push({
+      page: currentPage,
+      heading: currentHeading,
+      text,
+      rawLower: text.toLowerCase(),
+      headingLower: currentHeading.toLowerCase(),
+      tokens,
+      uniqueTokens: [...tf.keys()],
+      tf,
+      len: tokens.length || 1,
+    });
+  }
+
+  return chunks;
+}
+
+function scoreChunksBm25(chunks, baseTokensRaw, baseTokens, expandedTokens) {
+  const N = chunks.length;
+  if (!N || !expandedTokens.length) return [];
+
+  const avgdl = chunks.reduce((sum, c) => sum + c.len, 0) / N || 1;
+  const df = new Map();
+  for (const tok of expandedTokens) {
+    let count = 0;
+    for (const c of chunks) {
+      if (c.tf.has(tok)) count += 1;
+    }
+    df.set(tok, count);
+  }
+
+  const k1 = 1.5;
+  const b = 0.75;
+  const baseSet = new Set(baseTokens);
+  const phrase = baseTokensRaw.length >= 2 ? baseTokensRaw.join(' ') : '';
+  const scored = [];
+
+  for (const chunk of chunks) {
+    let score = 0;
+    for (const tok of expandedTokens) {
+      const freq = chunk.tf.get(tok) || 0;
+      const weight = baseSet.has(tok) ? 1.0 : 0.55;
+      if (freq > 0) {
+        const docFreq = df.get(tok) || 0;
+        const idf = Math.log((N - docFreq + 0.5) / (docFreq + 0.5) + 1);
+        const tfNorm = (freq * (k1 + 1)) / (freq + k1 * (1 - b + b * (chunk.len / avgdl)));
+        score += idf * tfNorm * weight;
+      } else if (baseSet.has(tok) && tok.length >= 5) {
+        // Check typo-tolerant fuzzy match only when exact/stem misses
+        if (chunk.uniqueTokens.some((ct) => isFuzzyMatch(tok, ct))) {
+          score += 1.6;
+        }
+      }
+      if (baseSet.has(tok) && chunk.headingLower.includes(tok)) {
+        score += 1.25;
+      }
+    }
+
+    if (phrase && chunk.rawLower.includes(phrase)) {
+      score += 5.0;
+    }
+
+    if (score > 0.25) {
+      scored.push({ score, chunk });
+    }
+  }
+
+  scored.sort((a, b2) => b2.score - a.score);
+  return scored;
+}
+
 /**
- * Pure client-side Q&A script engine that answers every aspect using structured fields + clause search.
+ * Pure client-side Q&A script engine using structured slots + heading/page-tagged BM25 + fuzzy search.
  */
 export function answerTenderQuestionClient(question, rawText, sections = []) {
   const q = String(question || '').trim();
@@ -632,68 +840,38 @@ export function answerTenderQuestionClient(question, rawText, sections = []) {
     }
   }
 
-  // 2. Full-text clause search over rawText with synonym expansion & label-value pairing
-  const baseTokens = qLower
+  // 2. Heading/page-tagged Okapi BM25 + synonym expansion + fuzzy typo matching
+  const baseTokensRaw = qLower
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
     .filter((w) => w.length >= 2 && !STOPWORDS.has(w));
+  const baseTokens = [...new Set(baseTokensRaw.map(normalizeToken))];
 
-  const expandedTokens = new Set(baseTokens);
-  for (const tok of baseTokens) {
-    if (QUERY_SYNONYMS[tok]) {
-      QUERY_SYNONYMS[tok].forEach((syn) => expandedTokens.add(syn));
+  const expandedSet = new Set(baseTokens);
+  for (const rawTok of baseTokensRaw) {
+    const syns = QUERY_SYNONYMS[rawTok] || QUERY_SYNONYMS[normalizeToken(rawTok)];
+    if (syns) {
+      syns.forEach((syn) => expandedSet.add(normalizeToken(syn)));
     }
   }
-  const searchTokens = [...expandedTokens];
+  const expandedTokens = [...expandedSet];
 
-  const rawLines = String(rawText || '')
-    .split(/\n+/)
-    .map(cleanQaLine)
-    .filter((l) => l.length >= 4 && !/^GeM\s+Bid\s+Document/i.test(l));
+  const chunks = buildQaChunks(rawText);
+  const scoredChunks = scoreChunksBm25(chunks, baseTokensRaw, baseTokens, expandedTokens);
 
-  const scoredLines = [];
-  for (let i = 0; i < rawLines.length; i++) {
-    const line = rawLines[i];
-    const lineLower = line.toLowerCase();
-    let score = 0;
-
-    for (const tok of searchTokens) {
-      if (lineLower.includes(tok)) {
-        const isBase = baseTokens.includes(tok);
-        score += (isBase ? 3 : 1.5) + (tok.length >= 6 ? 1 : 0);
-      }
-    }
-    if (baseTokens.length >= 2) {
-      const phrase = baseTokens.join(' ');
-      if (lineLower.includes(phrase)) score += 7;
-    }
-
-    if (score > 0) {
-      let snippet = line;
-      const nextLine = rawLines[i + 1] || '';
-      // Pair GeM "Label\nValue" lines cleanly
-      if (nextLine && line.length <= 55 && !/[.!?]$/.test(line) && nextLine.length <= 120) {
-        snippet = `${line.replace(/:$/, '')}: ${nextLine}`;
-      } else if (line.length < 140 && nextLine && nextLine.length >= 12) {
-        snippet = `${line} ${nextLine}`;
-      }
-      if (snippet.length > 320) {
-        snippet = `${snippet.slice(0, 317).replace(/\s+\S*$/, '')}...`;
-      }
-      scoredLines.push({ score, text: snippet });
-    }
-  }
-
-  scoredLines.sort((a, b) => b.score - a.score);
   const directLower = directMatches.map((d) => d.toLowerCase()).join(' ');
   const topExcerpts = [];
   const seenExcerpt = new Set();
-  for (const item of scoredLines) {
-    if (topExcerpts.length >= 3) break;
-    const key = item.text.slice(0, 55).toLowerCase();
+  for (const { chunk } of scoredChunks) {
+    if (topExcerpts.length >= 4) break;
+    const key = chunk.text.slice(0, 55).toLowerCase();
     if (!seenExcerpt.has(key) && !directLower.includes(key)) {
       seenExcerpt.add(key);
-      topExcerpts.push(item.text);
+      const citeParts = [];
+      if (chunk.page) citeParts.push(`Page ${chunk.page}`);
+      if (chunk.heading) citeParts.push(chunk.heading);
+      const prefix = citeParts.length ? `[${citeParts.join(' · ')}] ` : '';
+      topExcerpts.push(`${prefix}${chunk.text}`);
     }
   }
 
