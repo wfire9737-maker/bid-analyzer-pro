@@ -1610,12 +1610,26 @@ def ask_question(data: dict):
     try:
         question = (data.get("question") or "").strip()
         context = data.get("context")
+        summary_context = (data.get("summary_context") or "").strip()
 
-        if not question or not context:
+        if not question or not (context or summary_context):
             raise HTTPException(status_code=400, detail="Missing question or context")
 
-        answer = answer_question_deterministic(question, str(context))
-        return {"answer": answer}
+        combined_context = (
+            f"[[PAGE:0]]\nReport Summary:\n{summary_context}\n\n{context}"
+            if summary_context
+            else str(context)
+        )
+
+        try:
+            from qa_model.qa_infer import answer_with_extractive_qa
+
+            result = answer_with_extractive_qa(question, combined_context)
+            return result
+        except Exception as qa_err:
+            print(f"Extractive QA unavailable, using deterministic fallback: {qa_err}", flush=True)
+            answer = answer_question_deterministic(question, combined_context)
+            return {"answer": answer, "model": "deterministic-fallback"}
     except HTTPException:
         raise
     except Exception as e:

@@ -24,6 +24,7 @@ import {
   extractDocumentTextClient,
   translateSectionsClient,
 } from './tenderEngine';
+import { formatChatStyleQaResponse, matchTenderGlossary } from './tenderGlossary';
 import './index.css';
 
 const API_BASE_URL =
@@ -415,16 +416,227 @@ export default function App() {
     }
   };
 
-  const askWithPrompt = (promptText) => {
+  const synthesizeStructuredAnswer = (qLow) => {
+    const getSec = (id) => sections.find((s) => s.id === id);
+    const getRow = (id, label) => {
+      const s = getSec(id);
+      return s?.rows?.find((r) => r.label === label)?.value || '';
+    };
+
+    // 00. Plain-English glossary / beginner term definitions (from 20+100 persona surveys)
+    const glossaryAnswer = matchTenderGlossary(qLow);
+    if (glossaryAnswer) return glossaryAnswer;
+
+    // 0. Product Bid vs Service Bid classifier (clear direct answer)
+    if (/\b(product|goods|item)\b.*\b(service|services)\b|\b(service|services)\b.*\b(product|goods|item)\b|\b(is (this|it) (a )?(product|service|goods))\b/.test(qLow)) {
+      const cat = getRow('sec-01', 'Project / Category');
+      const fullLow = String(reportData?._full_text_context || '').toLowerCase();
+      const serviceCatRe = /\b(service|services|hiring|amc|maintenance|manpower|transport|rental|lease|cleaning|housekeeping|security|catering|consultancy|courier|repair|installation|outsourcing|operation)\b/i;
+      const isServiceByCat = Boolean(cat && serviceCatRe.test(cat));
+      const hasServiceClause = /service\s+provider\s+of\s+the\s+offered\s+service|service\s+level\s+agreement|\bsla\b|additional\s+qualification\/data\s+required/i.test(fullLow);
+      const isProductByText = /\b(boq\s*title|product\s*data\s*sheet|make\s*\/\s*model|brand\s*type|material\s*test\s*certificate)\b/i.test(fullLow);
+
+      if (isServiceByCat || (hasServiceClause && !isProductByText)) {
+        const reason = isServiceByCat
+          ? `Category ("${cat}") specifies a service.`
+          : 'The document references service-provider / SLA clauses.';
+        return `This is a Service Bid.\n${reason}`;
+      }
+      const reason = cat
+        ? `Category ("${cat}") specifies physical goods/products.`
+        : 'The document specifies supply of goods/products.';
+      return `This is a Product Bid.\n${reason}`;
+    }
+
+    // 1. Summary / Overview
+    if (/\b(summari[sz]e|summary|overview|explain|brief|tell me about|what is this tender|what is this bid)\b/.test(qLow)) {
+      const bidNo = getRow('sec-01', 'Bid Number');
+      const auth = getRow('sec-01', 'Issuing Authority');
+      const cat = getRow('sec-01', 'Project / Category');
+      const loc = getRow('sec-01', 'Location');
+      const deadline = getRow('sec-01', 'Submission Deadline');
+      const openDate = getRow('sec-01', 'Opening Date');
+      const validity = getRow('sec-01', 'Bid Validity');
+      const emd = getRow('sec-04', 'EMD');
+      const epbg = getRow('sec-04', 'ePBG / Performance Security');
+      const est = getRow('sec-04', 'Estimated Value');
+      const s2 = getSec('sec-02');
+      const s8 = getSec('sec-08');
+
+      const lines = [];
+      if (cat || auth || bidNo) {
+        lines.push(
+          `Here is a quick summary of ${bidNo ? `tender ${bidNo}` : 'this tender'}${auth ? `, issued by ${auth}` : ''}${cat ? ` for ${cat}` : ''}${loc ? ` (${loc})` : ''}.`
+        );
+      }
+      const keyFacts = [];
+      if (deadline) keyFacts.push(`Submission closes: ${deadline}`);
+      if (openDate) keyFacts.push(`Bid opening: ${openDate}`);
+      if (validity) keyFacts.push(`Bid validity: ${validity}`);
+      if (est) keyFacts.push(`Estimated value: ${est}`);
+      if (emd) keyFacts.push(`EMD: ${emd}`);
+      if (epbg) keyFacts.push(`ePBG: ${epbg}`);
+      if (keyFacts.length) {
+        lines.push('\nKey Details:\n' + keyFacts.map((f) => `- ${f}`).join('\n'));
+      }
+      if (s2?.alerts?.length) {
+        lines.push(
+          `\nWatch out for ${s2.alerts.length} red flag(s):\n` +
+            s2.alerts.slice(0, 4).map((a) => `- ${a.title}: ${a.text}`).join('\n')
+        );
+      }
+      if (s8?.tableRows?.length) {
+        lines.push(`\nDocuments detected: ${s8.tableRows.length} mandatory item(s). Ask "What documents are required?" for the full checklist.`);
+      }
+      if (lines.length) return lines.join('\n');
+    }
+
+    // 2. Eligibility / Who can apply / Traders
+    if (/\b(eligib|who can|can i apply|qualify|trader|reseller|turnover|experience|mse|msme|startup|mii|make in india)\b/.test(qLow)) {
+      const s5 = getSec('sec-05');
+      const s2 = getSec('sec-02');
+      const lines = [];
+      if (s5?.rows?.length) {
+        lines.push('Here are the eligibility and preference rules found in this tender:');
+        s5.rows.forEach((r) => lines.push(`- ${r.label}: ${r.value}`));
+      }
+      const traderAlert = s2?.alerts?.find((a) => /trader/i.test(a.title));
+      if (traderAlert) {
+        lines.push(`\nImportant note: ${traderAlert.text}`);
+      }
+      if (lines.length) return lines.join('\n');
+    }
+
+    // 3. Required Documents Checklist
+    if (/\b(document|checklist|certificate|what to upload|upload|paper)\b/.test(qLow)) {
+      const s8 = getSec('sec-08');
+      if (s8?.tableRows?.length) {
+        return (
+          `You should prepare the following ${s8.tableRows.length} document(s) mentioned in the tender:\n` +
+          s8.tableRows.map((r, i) => `${i + 1}. ${r[0]} (${r[1]}) - ${r[2]}`).join('\n')
+        );
+      }
+    }
+
+    // 4. Risks, Traps & Red Flags
+    if (/\b(risk|trap|red\s*flag|careful|warning|contradiction|reject|disqualif|atc)\b/.test(qLow)) {
+      const s2 = getSec('sec-02');
+      const s7 = getSec('sec-07');
+      const lines = [];
+      if (s2?.alerts?.length) {
+        lines.push(`I flagged ${s2.alerts.length} risk(s) / trap(s) to check carefully before bidding:`);
+        s2.alerts.forEach((a) => lines.push(`- ${a.title}: ${a.text}`));
+      }
+      if (s7?.bullets?.length) {
+        lines.push('\nKey Buyer ATC clauses:');
+        s7.bullets.forEach((b) => lines.push(`- ${b}`));
+      }
+      if (lines.length) return lines.join('\n');
+    }
+
+    // 5. Delivery Period & BOQ
+    if (/\b(boq|delivery|consignee|schedule|where to deliver|item|qty|quantity|location|address|city|office|place|where)\b/.test(qLow)) {
+      const loc = getRow('sec-01', 'Location');
+      const auth = getRow('sec-01', 'Issuing Authority');
+      const s3 = getSec('sec-03');
+      const lines = [];
+      if (loc) lines.push(`- Location: ${loc}`);
+      if (auth && /\b(office|authority|buyer|who)\b/.test(qLow)) lines.push(`- Issuing Authority: ${auth}`);
+      if (s3?.tableRows?.length) {
+        s3.tableRows.forEach((r) =>
+          lines.push(`- ${r[0]} | Qty: ${r[1]} | Location: ${r[2]} | Delivery: ${r[3]}`)
+        );
+      } else if (s3?.rows?.length) {
+        s3.rows.forEach((r) => lines.push(`- ${r.label}: ${r.value}`));
+      }
+      if (lines.length) {
+        return `Here are the location and delivery details:\n${lines.join('\n')}`;
+      }
+    }
+
+    // 6. Core single-field lookups
+    const directSlotMap = [
+      { test: /\b(deadline|end\s*date|last\s*date|closing|submission\s*date)\b/, labels: ['Submission Deadline', 'Opening Date'] },
+      { test: /\b(opening\s*date|open\s*date|when\s+will.*open)\b/, labels: ['Opening Date'] },
+      { test: /\b(publish|published|dated)\b/, labels: ['Publishing Date'] },
+      { test: /\b(validity|valid)\b/, labels: ['Bid Validity'] },
+      { test: /\b(estimat|budget|bid\s*value|tender\s*value)\b/, labels: ['Estimated Value'] },
+      { test: /\b(emd|earnest)\b/, labels: ['EMD'] },
+      { test: /\b(epbg|pbg|performance\s*security)\b/, labels: ['ePBG / Performance Security'] },
+      { test: /\b(bid\s*number|tender\s*id|bid\s*id)\b/, labels: ['Bid Number'] },
+      { test: /\b(reverse\s*auction|\bra\b)\b/, labels: ['Reverse Auction'] },
+      { test: /\b(payment|pay|invoice)\b/, labels: ['Payment Terms'] },
+    ];
+    const slotHits = [];
+    for (const rule of directSlotMap) {
+      if (rule.test.test(qLow)) {
+        for (const sec of sections) {
+          for (const row of sec.rows || []) {
+            if (rule.labels.includes(row.label) && row.value) {
+              slotHits.push(`- ${row.label}: ${row.value}`);
+            }
+          }
+        }
+      }
+    }
+    if (slotHits.length > 0) {
+      return `Here is what the tender specifies:\n${[...new Set(slotHits)].join('\n')}`;
+    }
+
+    return null;
+  };
+
+  const askWithPrompt = async (promptText) => {
     const q = (promptText ?? question).trim();
     if (!q || asking || !reportData) return;
     if (!promptText) setQuestion('');
     setAsking(true);
     try {
-      const answer = answerTenderQuestionClient(q, reportData._full_text_context || '', sections);
-      setQaHistory((prev) => [...prev, { q, a: answer }]);
+      const qLow = q.toLowerCase();
+      // 1. Conversational structured answer from all 8 extracted sections
+      const structured = synthesizeStructuredAnswer(qLow);
+      if (structured) {
+        setQaHistory((prev) => [...prev, { q, a: structured }]);
+        return;
+      }
+
+      // 2. Otherwise use fine-tuned encoder-only Extractive QA model on BOTH Summary and Full PDF
+      const ctx = reportData._full_text_context || '';
+      const summaryContext = sections
+        .map((s) => {
+          const parts = [s.title];
+          if (s.overview) parts.push(s.overview);
+          (s.rows || []).forEach((r) => parts.push(`${r.label}: ${r.value}`));
+          (s.alerts || []).forEach((a) => parts.push(`Risk - ${a.title}: ${a.text}`));
+          (s.bullets || []).forEach((b) => parts.push(`- ${b}`));
+          (s.tableRows || []).slice(0, 10).forEach((r) => parts.push(r.join(' | ')));
+          return parts.join('\n');
+        })
+        .join('\n\n');
+      const res = await fetch(`${API_BASE_URL}/ask${API_EXT}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: q, context: ctx, summary_context: summaryContext }),
+      });
+      if (!res.ok) throw new Error('QA API unavailable');
+      const data = await res.json();
+      if (data && data.answer) {
+        if (data.model && (data.model.includes('Qwen') || data.model.includes('SmolLM'))) {
+          setQaHistory((prev) => [...prev, { q, a: data.answer }]);
+          return;
+        }
+        const formatted = formatChatStyleQaResponse(q, data);
+        setQaHistory((prev) => [...prev, { q, a: formatted }]);
+        return;
+      }
+      throw new Error('Empty QA response');
     } catch {
-      setQaHistory((prev) => [...prev, { q, a: 'Unable to answer from document text.' }]);
+      try {
+        const answer = answerTenderQuestionClient(q, reportData._full_text_context || '', sections);
+        setQaHistory((prev) => [...prev, { q, a: answer }]);
+      } catch {
+        setQaHistory((prev) => [...prev, { q, a: 'Unable to answer from document text.' }]);
+      }
     } finally {
       setAsking(false);
     }
@@ -438,6 +650,43 @@ export default function App() {
     if (selectedSectionId === 'all') return visibleSections;
     return visibleSections.filter((s) => s.id === selectedSectionId);
   }, [visibleSections, selectedSectionId]);
+
+  const simpleSummary = useMemo(() => {
+    if (!sections.length) return null;
+    const getSec = (id) => sections.find((s) => s.id === id);
+    const getRow = (id, label) => getSec(id)?.rows?.find((r) => r.label === label)?.value || '';
+    const cat = getRow('sec-01', 'Project / Category');
+    const loc = getRow('sec-01', 'Location');
+    const deadline = getRow('sec-01', 'Submission Deadline');
+    const emd = getRow('sec-04', 'EMD');
+    const epbg = getRow('sec-04', 'ePBG / Performance Security');
+    const est = getRow('sec-04', 'Estimated Value');
+    const msePref = getRow('sec-05', 'MSE Purchase Preference');
+    const alerts = getSec('sec-02')?.alerts || [];
+    const docs = getSec('sec-08')?.tableRows || [];
+    const traderExcluded = alerts.some((a) => /trader/i.test(a.title));
+
+    return {
+      buying: [cat || 'See document details', loc ? `Location: ${loc}` : ''].filter(Boolean).join(' · '),
+      money: [
+        emd ? `Deposit to apply: ${emd}` : 'Deposit to apply: Not specified',
+        epbg ? `Guarantee after winning: ${epbg}` : '',
+        est ? `Estimated order value: ${est}` : '',
+      ].filter(Boolean).join(' | '),
+      whoCanApply: traderExcluded
+        ? 'Direct manufacturers/service providers get small-business preference; traders/resellers are excluded from it.'
+        : msePref
+          ? `Small-business preference: ${msePref}. Check experience & turnover rules below.`
+          : 'Check experience, turnover, and license rules in the Eligibility section below.',
+      deadline: deadline || 'Not clearly specified — check the official PDF.',
+      papers: docs.length
+        ? `${docs.slice(0, 6).map((d) => d[0]).join(', ')}${docs.length > 6 ? ` (+${docs.length - 6} more)` : ''}`
+        : 'See Submission Document Checklist below.',
+      warnings: alerts.length
+        ? alerts.slice(0, 3).map((a) => a.title).join(' · ')
+        : 'No major hidden traps automatically flagged — still review Buyer ATC.',
+    };
+  }, [sections]);
 
   return (
     <div className="ba-shell">
@@ -685,6 +934,44 @@ export default function App() {
               </div>
             )}
 
+            {simpleSummary && phase === 'done' && (
+              <ScrollReveal className="ba-simple-card">
+                <div className="ba-simple-head">
+                  <h2>Simple Summary (Plain English)</h2>
+                  <p>Quick answers with no hard acronyms — analyze deeper in the sections below or ask a question.</p>
+                </div>
+                <div className="ba-simple-grid">
+                  <div className="ba-simple-item">
+                    <span>What are they buying?</span>
+                    <strong>{simpleSummary.buying}</strong>
+                  </div>
+                  <div className="ba-simple-item">
+                    <span>Last date to apply</span>
+                    <strong>{simpleSummary.deadline}</strong>
+                  </div>
+                  <div className="ba-simple-item">
+                    <span>Money needed upfront &amp; value</span>
+                    <strong>{simpleSummary.money}</strong>
+                  </div>
+                  <div className="ba-simple-item">
+                    <span>Who can apply?</span>
+                    <strong>{simpleSummary.whoCanApply}</strong>
+                  </div>
+                  <div className="ba-simple-item">
+                    <span>Papers to keep ready</span>
+                    <strong>{simpleSummary.papers}</strong>
+                  </div>
+                  <div className="ba-simple-item is-warn">
+                    <span>Biggest warnings</span>
+                    <strong>{simpleSummary.warnings}</strong>
+                  </div>
+                </div>
+                <div className="ba-simple-note">
+                  Note: This tool helps you read the tender PDF. You submit your actual bid on the official GeM portal (gem.gov.in).
+                </div>
+              </ScrollReveal>
+            )}
+
             {visibleSections.length > 0 && (
               <div className="ba-report-top">
                 <h2 className="ba-report-title">Bid Analysis Report</h2>
@@ -821,9 +1108,37 @@ export default function App() {
                     <div className="ba-qa-list">
                       {qaHistory.map((item, idx) => (
                         <div key={idx} className="ba-qa-item">
-                          <div><strong>Q:</strong> {item.q}</div>
-                          <div style={{ marginTop: '0.25rem', color: '#334155', whiteSpace: 'pre-line' }}>
-                            <strong>A:</strong> {item.a}
+                          <div style={{ marginBottom: '0.45rem', color: '#0f172a' }}>
+                            <strong>Q:</strong> {item.q}
+                          </div>
+                          <div style={{ color: '#334155', lineHeight: 1.6 }}>
+                            {String(item.a || '')
+                              .split(/\n{2,}/)
+                              .map((block, bIdx) => {
+                                const lines = block.split('\n');
+                                const isSectionBlock =
+                                  lines.length >= 2 &&
+                                  /^(Direct Answer|What this means for you|Recommended action|Source excerpt|Key Details|Key Buyer ATC clauses)/i.test(
+                                    lines[0].trim()
+                                  );
+                                if (isSectionBlock) {
+                                  return (
+                                    <div key={bIdx} style={{ marginTop: bIdx === 0 ? 0 : '0.65rem' }}>
+                                      <div style={{ fontWeight: 600, fontSize: '0.82rem', color: '#1d4ed8', marginBottom: '0.15rem' }}>
+                                        {lines[0]}
+                                      </div>
+                                      <div style={{ whiteSpace: 'pre-line', color: '#1e293b' }}>
+                                        {lines.slice(1).join('\n')}
+                                      </div>
+                                    </div>
+                                  );
+                                }
+                                return (
+                                  <div key={bIdx} style={{ marginTop: bIdx === 0 ? 0 : '0.5rem', whiteSpace: 'pre-line' }}>
+                                    {block}
+                                  </div>
+                                );
+                              })}
                           </div>
                         </div>
                       ))}
