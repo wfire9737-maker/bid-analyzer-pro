@@ -223,8 +223,8 @@ export function findGlossaryContext(question, answerText = '') {
 }
 
 /**
- * Wrap a raw MiniLM extractive QA result in a clear, conversational, ChatGPT-style response.
- * Zero hallucination: the factual span comes verbatim from the tender; plain-English context comes from TENDER_GLOSSARY.
+ * Wrap a raw MiniLM extractive QA result in a sharp, professional procurement-advisor response.
+ * Zero hallucination: the factual span comes verbatim from the tender; advisory context comes from TENDER_GLOSSARY.
  */
 export function formatChatStyleQaResponse(question, qaData) {
   const rawAnswer = String(qaData?.raw_answer || '').trim();
@@ -236,27 +236,41 @@ export function formatChatStyleQaResponse(question, qaData) {
   if (!rawAnswer) {
     return (
       fallbackAnswer ||
-      'I could not find a clear answer to that in the uploaded tender document. Try rephrasing with a specific tender term (such as EMD, ePBG, delivery days, penalty, warranty, or stamp paper).'
+      'No conclusive clause was found for that query in the uploaded tender document. Consider checking the official GeM tender PDF or rephrasing with the specific clause term (e.g., EMD, ePBG, delivery schedule, liquidated damages, warranty, or stamp paper).'
     );
   }
 
+  const qLow = String(question || '').toLowerCase();
   const pageRef = page ? ` (Page ${page})` : '';
+  const cleanedSpan = rawAnswer.replace(/[.,;:\s]+$/, '').trim();
+  const displaySpan =
+    cleanedSpan && !/^(GEM\/|Rs\.|INR|IS\s|ISO\s)/i.test(cleanedSpan)
+      ? cleanedSpan.charAt(0).toUpperCase() + cleanedSpan.slice(1)
+      : cleanedSpan;
+
   const blocks = [
-    `Direct Answer${pageRef}\nAccording to the tender document, ${rawAnswer}.`,
+    `Executive Finding${pageRef}\nThe tender specifies: ${displaySpan}.`,
   ];
 
+  // Smart context classification for a tailored, executive tone
   const glossaryNote = findGlossaryContext(question, rawAnswer);
   if (glossaryNote) {
-    blocks.push(`What this means for you\n${glossaryNote.plain}`);
-    blocks.push(`Recommended action\n${glossaryNote.tip}`);
+    const contextLabel = /\b(emd|epbg|pbg|payment|turnover|fee|gst|budget|cost|value)\b/.test(qLow)
+      ? 'Financial Impact'
+      : /\b(penalty|liquidated|reject|disqualif|ip|stamp|forfeit|risk|late|delay|cure)\b/.test(qLow)
+        ? 'Risk & Compliance Impact'
+        : 'Procurement Context';
+    blocks.push(`${contextLabel}\n${glossaryNote.plain}`);
+    blocks.push(`Recommended Next Step\n${glossaryNote.tip}`);
   } else {
     blocks.push(
-      'Recommended action\nDouble-check this exact clause in the official tender PDF before submitting your bid.'
+      'Recommended Next Step\nVerify this requirement against the signed Buyer ATC and official GeM tender notice prior to bid submission.'
     );
   }
 
   if (snippet && confidence >= 0.45) {
-    blocks.push(`Source excerpt${pageRef}\n"${snippet}"`);
+    const cleanSnippet = snippet.replace(/\s+/g, ' ').trim();
+    blocks.push(`Source Reference${pageRef}\n"${cleanSnippet}"`);
   }
 
   return blocks.join('\n\n');

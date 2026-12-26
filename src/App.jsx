@@ -497,7 +497,7 @@ export default function App() {
       const s2 = getSec('sec-02');
       const lines = [];
       if (s5?.rows?.length) {
-        lines.push('Here are the eligibility and preference rules found in this tender:');
+        lines.push('Eligibility Assessment:');
         s5.rows.forEach((r) => lines.push(`- ${r.label}: ${r.value}`));
       }
       const traderAlert = s2?.alerts?.find((a) => /trader/i.test(a.title));
@@ -512,7 +512,7 @@ export default function App() {
       const s8 = getSec('sec-08');
       if (s8?.tableRows?.length) {
         return (
-          `You should prepare the following ${s8.tableRows.length} document(s) mentioned in the tender:\n` +
+          `Mandatory Submission Checklist (${s8.tableRows.length} items identified):\n` +
           s8.tableRows.map((r, i) => `${i + 1}. ${r[0]} (${r[1]}) - ${r[2]}`).join('\n')
         );
       }
@@ -524,7 +524,7 @@ export default function App() {
       const s7 = getSec('sec-07');
       const lines = [];
       if (s2?.alerts?.length) {
-        lines.push(`I flagged ${s2.alerts.length} risk(s) / trap(s) to check carefully before bidding:`);
+        lines.push(`Risk & Compliance Review (${s2.alerts.length} item(s) flagged for verification prior to bidding):`);
         s2.alerts.forEach((a) => lines.push(`- ${a.title}: ${a.text}`));
       }
       if (s7?.bullets?.length) {
@@ -1118,7 +1118,7 @@ export default function App() {
                                 const lines = block.split('\n');
                                 const isSectionBlock =
                                   lines.length >= 2 &&
-                                  /^(Direct Answer|What this means for you|Recommended action|Source excerpt|Key Details|Key Buyer ATC clauses)/i.test(
+                                  /^(Executive Finding|Financial Impact|Risk & Compliance Impact|Procurement Context|Recommended Next Step|Source Reference|Direct Answer|What this means for you|Recommended action|Source excerpt|Key Details|Key Buyer ATC clauses)/i.test(
                                     lines[0].trim()
                                   );
                                 if (isSectionBlock) {

@@ -177,7 +177,7 @@ def rank_windows(question: str, windows: list[dict[str, Any]], top_k: int = 6) -
 
 
 _LEAKED_LABEL_RE = re.compile(
-    r"\s+(?:Department(?:\s+Name)?|Organisation(?:\s+Name)?|Office(?:\s+Name)?|Contact\s+details\s+of|"
+    r"\s+(?:Department(?:\s+Name)?|Organisation(?:\s+Name)?|Office\s+Name|Contact\s+details\s+of|"
     r"Financial\s+Document\s+Indicating|MSE\s+Relaxation|Startup\s+Relaxation|"
     r"Bid\s+End\s+Date|Bid\s+Opening\s+Date|Estimated\s+Bid\s+Value|EMD\s+Amount|ePBG\s+Required)\b.*$",
     flags=re.IGNORECASE,
