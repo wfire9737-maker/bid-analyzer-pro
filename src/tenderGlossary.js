@@ -144,6 +144,41 @@ export const TENDER_GLOSSARY = [
       'On GeM, there is usually no fee just to apply. You only lock up money if EMD (application deposit) is required — and EMD is refunded if you do not win. A Performance Guarantee (ePBG/PBG) is only required AFTER you win the contract.',
     tip: 'Check if you qualify for an MSE/Udyam or Startup exemption before arranging cash EMD.',
   },
+  {
+    keys: ['multi-schedule', 'multiple schedules', 'per schedule', 'separate maf', 'separate emd', 'one maf'],
+    title: 'Multi-Schedule BOQ Rules (MAF, EMD & LD)',
+    plain:
+      'In multi-schedule tenders, each schedule can be awarded separately. Unless the Buyer ATC explicitly allows one combined letter, upload schedule-wise OEM Authorizations (MAF) referencing the bid number and confirm whether EMD and Liquidated Damages apply per schedule or to the total contract.',
+    tip: 'Read the schedule-level notes in Buyer ATC carefully so a missing schedule document does not disqualify your entire bid.',
+  },
+  {
+    keys: ['limited tender', 'pac tender', 'proprietary article', 'proprietary'],
+    title: 'Limited / PAC (Proprietary Article Certificate) Tender',
+    plain:
+      'A PAC or Limited tender restricts participation to specific approved makes/OEMs or invited vendors because the buyer certified that only that product/brand meets the operational need.',
+    tip: 'If you are not the named OEM or its authorized distributor with a bid-specific MAF, do not bid without first checking eligibility with the buyer.',
+  },
+  {
+    keys: ['nabl', 'third-party lab', 'third party lab', 'batch-wise', 'batch report'],
+    title: 'NABL Third-Party Testing vs Manufacturer MTC',
+    plain:
+      'An NABL-accredited lab report is an independent third-party test certificate, which costs more and takes longer than a manufacturer’s own batch Material Test Certificate (MTC). Some tenders require NABL for every lot/schedule, while others accept an OEM batch report.',
+    tip: 'Verify whether the specification asks for NABL specifically before pricing — lab fees should be built into your unit rate.',
+  },
+  {
+    keys: ['cure period', 'technical clarification', 'representation', 'minor delay'],
+    title: 'Cure Period & Technical Clarifications',
+    plain:
+      'GeM tenders usually grant a short Technical Clarification window (commonly 2 days) to answer buyer queries on missing/unclear documents — but buyers are NOT required to grant a cure period for major omissions like missing signatures, stamp paper affidavits, or late delivery breaches.',
+    tip: 'Monitor GeM notifications daily after bid opening so you never miss the short clarification window.',
+  },
+  {
+    keys: ['gst on epbg', 'forfeiture', 'itc', 'input tax credit'],
+    title: 'GST & ITC on ePBG / LD Forfeiture',
+    plain:
+      'EMD and ePBG deposits themselves are refundable security deposits (not taxable supplies), so GST is normally not charged when lodging them. Tax treatment of forfeited amounts or Liquidated Damages depends on current GST rules and contract terms.',
+    tip: 'Always confirm GST invoice and forfeiture accounting with your Chartered Accountant (CA) before executing high-value contracts.',
+  },
 ];
 
 /**
