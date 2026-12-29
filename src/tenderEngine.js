@@ -15,8 +15,17 @@ function ok(val) {
   return !isMissing(val);
 }
 
+function classifyTenderLink(url) {
+  const u = String(url || '').toLowerCase();
+  if (/boq|bill.*quant/.test(u)) return 'BOQ / Item Sheet';
+  if (/atc|additional.*term/.test(u)) return 'Buyer ATC Document';
+  if (/spec|catalog|datasheet|technical|drawing|pdf/.test(u)) return 'Specification Document';
+  if (/gem\.gov\.in/.test(u)) return 'GeM Tender Attachment';
+  return 'External Reference Link';
+}
+
 /**
- * Extract readable text from a PDF or plain-text file completely on the user's device.
+ * Extract readable text and embedded hyperlinks from a PDF or plain-text file on the user's device.
  */
 export async function extractDocumentTextClient(file, onProgress) {
   if (!file) throw new Error('No file selected.');
@@ -26,8 +35,18 @@ export async function extractDocumentTextClient(file, onProgress) {
   if (!isPdf) {
     if (onProgress) onProgress(40);
     const text = await file.text();
+    const urlMatches = text.match(/https?:\/\/[^\s<>)"'\\]+/gi) || [];
+    const seen = new Set();
+    const links = [];
+    for (const raw of urlMatches) {
+      const url = raw.replace(/[.,;)]+$/, '');
+      if (/^https?:\/\//i.test(url) && !seen.has(url)) {
+        seen.add(url);
+        links.push({ url, page: 1, label: classifyTenderLink(url) });
+      }
+    }
     if (onProgress) onProgress(100);
-    return { text, pageCount: 1 };
+    return { text, pageCount: 1, links };
   }
 
   if (onProgress) onProgress(8);
@@ -38,6 +57,16 @@ export async function extractDocumentTextClient(file, onProgress) {
   const pdf = await loadingTask.promise;
   const totalPages = pdf.numPages || 1;
   const pages = [];
+  const links = [];
+  const seenUrls = new Set();
+
+  const addLink = (rawUrl, pageNum) => {
+    const url = String(rawUrl || '').trim().replace(/[.,;)]+$/, '');
+    if (!/^https?:\/\//i.test(url) || seenUrls.has(url)) return;
+    if (/^(https?:\/\/)?(www\.)?(w3\.org|schemas\.openxmlformats\.org|ns\.adobe\.com)/i.test(url)) return;
+    seenUrls.add(url);
+    links.push({ url, page: pageNum, label: classifyTenderLink(url) });
+  };
 
   for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
     const page = await pdf.getPage(pageNum);
@@ -60,7 +89,26 @@ export async function extractDocumentTextClient(file, onProgress) {
       }
     }
     if (currentLine.length) rows.push(currentLine.join(' '));
-    pages.push(rows.join('\n'));
+    const pageText = rows.join('\n');
+    pages.push(pageText);
+
+    // 1. Extract clickable PDF link annotations
+    try {
+      const annots = await page.getAnnotations();
+      for (const ann of annots || []) {
+        if (ann && ann.subtype === 'Link' && ann.url) {
+          addLink(ann.url, pageNum);
+        }
+      }
+    } catch {
+      // Ignore annotation errors on malformed PDFs
+    }
+
+    // 2. Also capture plain-text URLs printed on the page
+    const textUrls = pageText.match(/https?:\/\/[^\s<>)"'\\]+/gi) || [];
+    for (const u of textUrls) {
+      addLink(u, pageNum);
+    }
 
     if (onProgress) {
       const pct = 15 + Math.round((pageNum / totalPages) * 85);
@@ -71,6 +119,7 @@ export async function extractDocumentTextClient(file, onProgress) {
   return {
     text: pages.map((p, idx) => `[[PAGE:${idx + 1}]]\n${p}`).join('\n\n'),
     pageCount: totalPages,
+    links: links.slice(0, 30),
   };
 }
 

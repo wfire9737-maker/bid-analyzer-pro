@@ -235,6 +235,8 @@ export default function App() {
   const [question, setQuestion] = useState('');
   const [asking, setAsking] = useState(false);
   const [qaHistory, setQaHistory] = useState([]);
+  const [pdfLinks, setPdfLinks] = useState([]);
+  const [inspectedLinks, setInspectedLinks] = useState({});
 
   const fileInputRef = useRef(null);
   const statusLabelId = useId();
@@ -265,6 +267,8 @@ export default function App() {
     setReportData(null);
     setOriginalReportData(null);
     setQaHistory([]);
+    setPdfLinks([]);
+    setInspectedLinks({});
     setTranslateNotice(null);
     setError(null);
     setUploadProgress(5);
@@ -278,6 +282,9 @@ export default function App() {
       }
 
       setPhase('analyzing');
+      if (Array.isArray(extracted.links) && extracted.links.length > 0) {
+        setPdfLinks(extracted.links);
+      }
       const { sections: extractedSections, report } = analyzeTenderClient(rawText);
       for (const sec of extractedSections) {
         setSections((prev) => [...prev, sec]);
@@ -334,8 +341,50 @@ export default function App() {
     setReportData(null);
     setOriginalReportData(null);
     setQaHistory([]);
+    setPdfLinks([]);
+    setInspectedLinks({});
     setError(null);
     setTranslateNotice(null);
+  };
+
+  const handleInspectLink = async (link) => {
+    const url = link?.url;
+    if (!url) return;
+    setInspectedLinks((prev) => ({ ...prev, [url]: { status: 'loading' } }));
+    try {
+      const res = await fetch(`${API_BASE_URL}/inspect-link`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Could not inspect linked document.');
+      setInspectedLinks((prev) => ({
+        ...prev,
+        [url]: {
+          status: 'done',
+          preview: data.preview_text || '',
+          pageCount: data.page_count || 1,
+          chars: data.extracted_chars || 0,
+        },
+      }));
+      if (data.full_text) {
+        setReportData((prev) => {
+          if (!prev) return prev;
+          const baseCtx = prev._full_text_context || '';
+          if (baseCtx.includes(url)) return prev;
+          return {
+            ...prev,
+            _full_text_context: `${baseCtx}\n\n[[LINKED:${url}]]\n${data.full_text}`,
+          };
+        });
+      }
+    } catch (e) {
+      setInspectedLinks((prev) => ({
+        ...prev,
+        [url]: { status: 'error', error: e.message || 'Unable to fetch link (server offline or login required).' },
+      }));
+    }
   };
 
   const handleTranslate = async () => {
@@ -1080,6 +1129,62 @@ export default function App() {
                 </section>
               </ScrollReveal>
             ))}
+
+            {phase === 'done' && pdfLinks.length > 0 && (
+              <ScrollReveal delay={60}>
+                <section className="ba-section-card" aria-label="Linked specification documents">
+                  <div className="ba-section-header">
+                    <h2>Linked Documents &amp; Specifications ({pdfLinks.length})</h2>
+                  </div>
+                  <p className="ba-overview">
+                    Embedded hyperlinks found inside this tender PDF. Click <strong>Inspect Content</strong> to read the linked specification file and include it in Q&amp;A.
+                  </p>
+                  <div className="ba-links-list">
+                    {pdfLinks.map((lnk) => {
+                      const state = inspectedLinks[lnk.url];
+                      return (
+                        <div key={lnk.url} className="ba-link-item">
+                          <div className="ba-link-row">
+                            <div className="ba-link-meta">
+                              <div className="ba-link-title">
+                                {lnk.label}
+                                <span className="ba-page-badge">Page {lnk.page}</span>
+                              </div>
+                              <a href={lnk.url} target="_blank" rel="noopener noreferrer" className="ba-link-url">
+                                {lnk.url}
+                              </a>
+                            </div>
+                            <button
+                              type="button"
+                              className="ba-btn ba-btn-primary"
+                              disabled={state?.status === 'loading'}
+                              onClick={() => handleInspectLink(lnk)}
+                            >
+                              {state?.status === 'loading'
+                                ? 'Reading...'
+                                : state?.status === 'done'
+                                  ? 'Re-Inspect'
+                                  : 'Inspect Content'}
+                            </button>
+                          </div>
+                          {state?.status === 'done' && (
+                            <div className="ba-link-preview">
+                              <div className="ba-link-preview-meta">
+                                Extracted {state.chars} chars ({state.pageCount} page{state.pageCount === 1 ? '' : 's'}) — added to Q&amp;A context.
+                              </div>
+                              <pre>{state.preview}</pre>
+                            </div>
+                          )}
+                          {state?.status === 'error' && (
+                            <div className="ba-link-err">{state.error}</div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              </ScrollReveal>
+            )}
 
             {phase === 'done' && reportData && (
               <ScrollReveal delay={80}>

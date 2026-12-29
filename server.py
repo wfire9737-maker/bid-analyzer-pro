@@ -1605,6 +1605,88 @@ def answer_question_deterministic(question: str, context_text: str) -> str:
     return "Document excerpts:\n- " + "\n- ".join(excerpts)
 
 
+@app.post("/api/inspect-link")
+def inspect_linked_document(data: dict):
+    """Safely fetch a public URL embedded in a tender PDF (spec/BOQ/ATC) and extract readable text."""
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+
+    url = (data.get("url") or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="Only valid http/https URLs are supported.")
+
+    # SSRF protection: resolve hostname and block private/loopback/link-local/reserved IPs
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, None)
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                raise HTTPException(status_code=400, detail="Blocked private or internal host.")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=400, detail="Could not resolve target host.")
+
+    max_bytes = 8 * 1024 * 1024  # 8 MB limit
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; BidAnalyzerPro/1.0)"},
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            raw_bytes = resp.read(max_bytes + 1)
+            if len(raw_bytes) > max_bytes:
+                raise HTTPException(status_code=413, detail="Linked file exceeds 8 MB safety limit.")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Could not fetch linked file: {e}")
+
+    extracted_text = ""
+    page_count = 1
+    is_pdf = "application/pdf" in content_type or url.lower().split("?")[0].endswith(".pdf") or raw_bytes[:5] == b"%PDF-"
+
+    if is_pdf:
+        try:
+            import fitz  # PyMuPDF
+
+            doc = fitz.open(stream=raw_bytes, filetype="pdf")
+            try:
+                page_count = len(doc)
+                chunks = []
+                for i in range(min(page_count, 25)):
+                    txt = (doc[i].get_text("text") or "").strip()
+                    if txt:
+                        chunks.append(f"[[PAGE:{i + 1}]]\n{txt}")
+                extracted_text = "\n\n".join(chunks)
+            finally:
+                doc.close()
+        except Exception as e:
+            raise HTTPException(status_code=422, detail=f"Failed to read linked PDF: {e}")
+    else:
+        decoded = raw_bytes.decode("utf-8", errors="ignore")
+        if "<html" in decoded.lower() or "text/html" in content_type:
+            decoded = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", decoded, flags=re.IGNORECASE | re.DOTALL)
+            decoded = re.sub(r"<[^>]+>", " ", decoded)
+        extracted_text = re.sub(r"\s+", " ", decoded).strip()
+
+    cleaned = extracted_text.strip()
+    if not cleaned:
+        raise HTTPException(status_code=422, detail="No readable text found inside the linked file (it may be scanned or require login).")
+
+    return {
+        "url": url,
+        "content_type": "pdf" if is_pdf else (content_type or "text"),
+        "page_count": page_count,
+        "extracted_chars": len(cleaned),
+        "preview_text": cleaned[:2200],
+        "full_text": cleaned[:20000],
+    }
+
+
 @app.post("/api/ask")
 def ask_question(data: dict):
     try:
