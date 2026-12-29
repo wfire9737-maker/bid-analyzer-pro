@@ -124,34 +124,74 @@ export async function extractDocumentTextClient(file, onProgress) {
 }
 
 /**
- * Strip repetitive GeM bilingual headers/footers and page markers so regex stays clean.
+ * Strip repetitive GeM bilingual Hindi prefixes, Devanagari characters, and page markers.
  */
 export function preprocessTenderText(rawText) {
   if (!rawText) return '';
   let text = String(rawText).replace(/\r\n/g, '\n');
   text = text.replace(/^\s*\[\[PAGE:\d+\]\]\s*$/gm, '');
-  text = text.replace(/Bid Document\s*\n\s*Bid Details.*?(?=Bid End Date\/Time|$)/gis, (m) => m);
   text = [...text]
     .map((ch) => {
       const code = ch.charCodeAt(0);
       return code < 32 && ch !== '\n' && ch !== '\r' && ch !== '\t' ? ' ' : ch;
     })
     .join('');
-  text = text.replace(/[ \t]{2,}/g, ' ');
-  return text.trim();
+
+  const cleanedLines = [];
+  for (const rawLine of text.split('\n')) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    // On bilingual "Hindi / English" GeM lines, keep only the clean English portion after '/'
+    if (trimmed.includes('/') && /[\u0900-\u097F]/.test(trimmed)) {
+      const afterSlash = trimmed.split('/').slice(1).join('/').replace(/[\u0900-\u097F]+/g, ' ');
+      const eng = afterSlash.replace(/\s+/g, ' ').replace(/^[ :;|,-]+/, '').trim();
+      if (eng && /[A-Za-z0-9]/.test(eng)) {
+        cleanedLines.push(eng);
+      }
+      continue;
+    }
+    const noHindi = trimmed
+      .replace(/[\u0900-\u097F]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (noHindi && /[A-Za-z0-9]/.test(noHindi)) {
+      cleanedLines.push(noHindi);
+    }
+  }
+  return cleanedLines.join('\n').trim();
 }
 
-function extractFirstMatch(text, patterns) {
+function stripHindiStrict(val) {
+  return String(val ?? '')
+    .replace(/[\u0900-\u097F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s/|:;,.-]+|[\s|:;,-]+$/g, '')
+    .trim();
+}
+
+function isValidStrict(val, validator) {
+  const s = stripHindiStrict(val);
+  if (!s || MISSING_VALUES.has(s.toLowerCase())) return false;
+  if (/^(and|or|of|to|the|for|in|as|by|with|per|from)$/i.test(s)) return false;
+  if (/^(and|of|or|to|with|for)\s+/i.test(s)) return false;
+  return validator ? validator(s) : true;
+}
+
+function extractStrict(text, patterns, validator) {
   for (const pat of patterns) {
     const m = text.match(pat);
     if (m && m[1]) {
-      const cleaned = m[1].replace(/\s+/g, ' ').trim();
-      if (cleaned && !MISSING_VALUES.has(cleaned.toLowerCase())) {
+      const cleaned = stripHindiStrict(m[1]);
+      if (isValidStrict(cleaned, validator)) {
         return cleaned;
       }
     }
   }
   return '';
+}
+
+function extractFirstMatch(text, patterns) {
+  return extractStrict(text, patterns, null);
 }
 
 function extractAllEmails(text) {
@@ -311,19 +351,22 @@ export function analyzeTenderClient(rawText) {
     /\bPlace\s+of\s+(?:Delivery|Supply|Service)\s*[:\s]+([^\n]+)/i,
   ]);
 
-  // Never use Ministry/Organisation (e.g. "Indian Army") as a geographic Location
-  const invalidLocRe = /^(ministry|department|indian\s+army|indian\s+navy|indian\s+air\s+force|n\/a|na|india|none|\*)$/i;
+  // Never use Ministry/Organisation (e.g. "Indian Army") or prose ("and Quantity") as a geographic Location
+  const invalidLocRe = /^(ministry|department|indian\s+army|indian\s+navy|indian\s+air\s+force|n\/a|na|india|none|\*|and\s+quantity|reporting\s+officer|consignee|quantity)$/i;
   const cleanLocCandidate = (v) => {
     if (!v) return '';
-    const s = String(v).replace(/\s+/g, ' ').replace(/^[•\-*:|]+|[•\-*:|]+$/g, '').trim();
+    const s = stripHindiStrict(v);
     if (!s || s.length < 3 || invalidLocRe.test(s)) return '';
+    if (/^(and|of|or|to|with|for|reporting|quantity|shall)\b/i.test(s)) return '';
     if (/^(ministry\s+of|department\s+of)\b/i.test(s) && !/\b[1-8]\d{5}\b/.test(s)) return '';
     return s;
   };
 
+  const validDeliveryAddr = cleanLocCandidate(deliveryAddr);
+
   const location =
     cleanLocCandidate(explicitLocation) ||
-    cleanLocCandidate(deliveryAddr) ||
+    validDeliveryAddr ||
     cleanLocCandidate(pinAddress) ||
     cleanLocCandidate(officeName) ||
     cleanLocCandidate(indianState) ||
@@ -331,60 +374,131 @@ export function analyzeTenderClient(rawText) {
 
   const contact = extractAllEmails(sourceText) || extractFirstMatch(sourceText, [/Contact\s*Details\s*[:\s]+([^\n]+)/i]);
 
-  const bidType = extractFirstMatch(sourceText, [/Type\s*of\s*Bid\s*[:\s]+([^\n]+)/i]);
-  const evalMethod = extractFirstMatch(sourceText, [/Evaluation\s*Method\s*[:\s]+([^\n]+)/i]);
-  const reverseAuction = extractFirstMatch(sourceText, [/Bid\s*to\s*RA\s*enabled\s*[:\s]+([^\n]+)/i]);
+  const bidType = extractStrict(
+    sourceText,
+    [/Type\s*of\s*Bid\s*[:\s\n]+(Two\s+Packet\s+Bid|Single\s+Packet\s+Bid)/i],
+    null
+  );
+  const evalMethod = extractStrict(
+    sourceText,
+    [/Evaluation\s*Method\s*[:\s\n]+([A-Za-z0-9\s-]{5,55})/i],
+    (s) => /evaluation/i.test(s)
+  );
+  const reverseAuction = extractStrict(
+    sourceText,
+    [/Bid\s*to\s*RA\s*enabled\s*[:\s\n]+(Yes|No)/i],
+    (s) => /^(yes|no)$/i.test(s)
+  );
 
-  const emd = extractFirstMatch(sourceText, [
-    /EMD\s*Amount\s*[:\s]+([^\n]+)/i,
-    /EMD\s*Required\s*[:\s]+([^\n]+)/i,
-  ]);
-  const epbg = extractFirstMatch(sourceText, [
-    /ePBG\s*Percentage\(?%?\)?\s*[:\s]+([^\n]+)/i,
-    /ePBG\s*Required\s*[:\s]+([^\n]+)/i,
-  ]);
-  const estValue = extractFirstMatch(sourceText, [/Estimated\s*Bid\s*Value\s*[:\s]+([^\n]+)/i]);
-  const tenderFee = extractFirstMatch(sourceText, [/Tender\s*Fee\s*[:\s]+([^\n]+)/i]);
-  const paymentTerms = extractFirstMatch(sourceText, [
-    /Payment\s*Terms\s*[:\s]+([^\n]+)/i,
-    /(100%\s*payment[^\n.]{0,120})/i,
-  ]);
+  const emd = extractStrict(
+    sourceText,
+    [
+      /EMD\s*Amount\s*[:\s\n]+((?:Rs\.?|INR)?\s*\d[\d,]*(?:\.\d+)?)/i,
+      /EMD\s*Required\s*[:\s\n]+(Yes|No|Exempt(?:ed)?)/i,
+    ],
+    (s) => /^(yes|no|exempt(?:ed)?)$/i.test(s) || /\d/.test(s)
+  );
+  const epbg = extractStrict(
+    sourceText,
+    [
+      /ePBG\s*Percentage\(?%?\)?\s*[:\s\n]+(\d+(?:\.\d+)?\s*%?)/i,
+      /ePBG\s*Required\s*[:\s\n]+(Yes|No|Exempt(?:ed)?)/i,
+    ],
+    (s) => /^(yes|no|exempt(?:ed)?)$/i.test(s) || /\d/.test(s)
+  );
+  const estValue = extractStrict(
+    sourceText,
+    [/Estimated\s*Bid\s*Value\s*[:\s\n]+((?:Rs\.?|INR)?\s*\d[\d,]*(?:\.\d+)?)/i],
+    (s) => /\d/.test(s)
+  );
+  const tenderFee = extractStrict(
+    sourceText,
+    [
+      /Tender\s*Fee\s*[:\s\n]+((?:Rs\.?|INR)?\s*\d[\d,]*(?:\.\d+)?|Exempt(?:ed)?|Nil|Free|No|Yes)/i,
+    ],
+    (s) => (/^(yes|no|exempt(?:ed)?|nil|free)$/i.test(s) || /\d/.test(s)) && !/as the case may be/i.test(s)
+  );
+  const paymentTerms = extractStrict(
+    sourceText,
+    [
+      /Payment\s*Terms\s*[:\s\n]+([^\n]{10,160})/i,
+      /(\d{1,3}%\s*payment[^\n.]{5,120})/i,
+    ],
+    (s) => /\d|crac|pfms|eft|days|supply|delivery/i.test(s)
+  );
 
-  const experienceReq = extractFirstMatch(sourceText, [
-    /Years\s*of\s*Past\s*Experience\s*Required[^:\n]*[:\s]+([^\n]+)/i,
-    /Past\s*Experience\s*[:\s]+([^\n]+)/i,
-  ]);
-  const turnoverReq = extractFirstMatch(sourceText, [
-    /Minimum\s*Average\s*Annual\s*Turnover[^:\n]*[:\s]+([^\n]+)/i,
-    /Annual\s*Turnover\s*[:\s]+([^\n]+)/i,
-  ]);
-  const oemTurnover = extractFirstMatch(sourceText, [
-    /OEM\s*Average\s*Turnover[^:\n]*[:\s]+([^\n]+)/i,
-  ]);
-  const mseRelax = extractFirstMatch(sourceText, [/MSE\s*Relaxation[^:\n]*[:\s]+([^\n]+)/i]);
-  const startupRelax = extractFirstMatch(sourceText, [/Startup\s*Relaxation[^:\n]*[:\s]+([^\n]+)/i]);
-  const msePref = extractFirstMatch(sourceText, [/MSE\s*Purchase\s*Preference\s*[:\s]+([^\n]+)/i]);
-  const miiPref = extractFirstMatch(sourceText, [/MII\s*Purchase\s*Preference\s*[:\s]+([^\n]+)/i]);
+  const experienceReq = extractStrict(
+    sourceText,
+    [
+      /Years\s*of\s*Past\s*Experience\s*Required[^\n\d]*(\d+\s*Year\(?s?\)?)/i,
+      /Years\s*of\s*Past\s*Experience\s*Required[^:\n]*[:\s\n]+(\d+\s*Year\(?s?\)?|Exempt(?:ed)?|No|Yes)/i,
+    ],
+    (s) => !/same\/similar/i.test(s) && (/\d+\s*year/i.test(s) || /^(yes|no|exempt(?:ed)?)$/i.test(s))
+  );
+  const turnoverReq = extractStrict(
+    sourceText,
+    [
+      /Minimum\s*Average\s*Annual\s*Turnover[^\n]*?(\d[\d,.]*\s*(?:Lakh|Crore|Cr|Lakhs|INR|Rs\.?)?)/i,
+      /Minimum\s*Average\s*Annual\s*Turnover[^:\n]*[:\s\n]+([^\n]{2,45})/i,
+    ],
+    (s) => !/financial\s+years?\)?$/i.test(s) && (/\d/.test(s) || /^(yes|no|not\s+required|exempt)/i.test(s))
+  );
+  const oemTurnover = extractStrict(
+    sourceText,
+    [/OEM\s*Average\s*Turnover[^\n]*?(\d[\d,.]*\s*(?:Lakh|Crore|Cr|Lakhs|INR|Rs\.?)(?:\s*\(s\))?)/i],
+    (s) => /\d/.test(s)
+  );
+  const mseRelax = extractStrict(
+    sourceText,
+    [/MSE\s*Relaxation[^\n]*?[:\s\n]+(Yes\s*\|\s*(?:Complete|Partial)[^\n]{0,30}|Yes|No)/i],
+    (s) => /^(yes|no)/i.test(s) && !/^experience/i.test(s)
+  );
+  const startupRelax = extractStrict(
+    sourceText,
+    [/Startup\s*Relaxation[^\n]*?[:\s\n]+(Yes\s*\|\s*(?:Complete|Partial)[^\n]{0,30}|Yes|No)/i],
+    (s) => /^(yes|no)/i.test(s) && !/^experience/i.test(s)
+  );
+  const msePref = extractStrict(
+    sourceText,
+    [/MSE\s*Purchase\s*Preference\s*[:\s\n]+(Yes|No)/i],
+    (s) => /^(yes|no)$/i.test(s)
+  );
+  const miiPref = extractStrict(
+    sourceText,
+    [/MII\s*Purchase\s*Preference\s*[:\s\n]+(Yes|No)/i],
+    (s) => /^(yes|no)$/i.test(s)
+  );
+
+  const validDeliveryPeriod = isValidStrict(
+    deliveryPeriod,
+    (s) => /\d+\s*(?:days?|months?|weeks?)/i.test(s) || /^\d{1,4}$/.test(s)
+  )
+    ? stripHindiStrict(deliveryPeriod)
+    : '';
 
   const requiredStandards = extractFirstMatch(sourceText, [
     /Required\s*Standards\s*[:\s]+([^\n]+)/i,
     /\b(IS\s*\d{3,5}(?::\d{4})?|ISO\s*\d{4,5})\b/i,
   ]);
-  const makeModel = extractFirstMatch(sourceText, [/Make\s*\/?\s*Model\s*[:\s]+([^\n]+)/i]);
-  const arbitration = extractFirstMatch(sourceText, [/Arbitration\s*(?:Clause)?\s*[:\s]+([^\n]+)/i]);
-  const mediation = extractFirstMatch(sourceText, [/Mediation\s*(?:Clause)?\s*[:\s]+([^\n]+)/i]);
+  const makeModel = extractStrict(
+    sourceText,
+    [/Make\s*\/?\s*Model\s*[:\s\n]+([^\n]{3,80})/i],
+    (s) => !/except\s+in\s+case\s+of|manufacturer\s*\/\s*dealer/i.test(s)
+  );
+  const arbitration = extractStrict(sourceText, [/Arbitration\s*(?:Clause)?\s*[:\s\n]+(Yes|No)/i], (s) => /^(yes|no)$/i.test(s));
+  const mediation = extractStrict(sourceText, [/Mediation\s*(?:Clause)?\s*[:\s\n]+(Yes|No)/i], (s) => /^(yes|no)$/i.test(s));
 
   // BOQ / Consignees
   const consigneeMatches = [...sourceText.matchAll(/^\s*(\d{1,3})\s+([A-Za-z][A-Za-z0-9\s,.\-/()]{3,60}?)\s+(\d+(?:\.\d+)?)\s+(\d{1,4})\s*$/gm)];
   const boqRows = [];
   if (ok(category)) {
-    const parts = category.split(/[,;]/).map((s) => s.trim()).filter(Boolean).slice(0, 15);
+    const parts = category.split(/[,;]/).map((s) => stripHindiStrict(s)).filter(Boolean).slice(0, 15);
     for (const part of parts) {
       boqRows.push([
         part,
         parts.length === 1 && ok(quantity) ? quantity : '-',
-        ok(deliveryAddr) ? deliveryAddr : location,
-        ok(deliveryPeriod) ? deliveryPeriod : '-',
+        validDeliveryAddr || location,
+        validDeliveryPeriod || '-',
       ]);
     }
   } else if (consigneeMatches.length) {
@@ -444,8 +558,9 @@ export function analyzeTenderClient(rawText) {
 
   const cleanRows = (pairs) =>
     pairs
-      .filter(([, v]) => ok(v))
-      .map(([label, value]) => ({ label, value: String(value).trim() }));
+      .map(([label, value]) => [label, stripHindiStrict(value)])
+      .filter(([, v]) => ok(v) && !/^(and|of|or|to|the|for|in|as|by|with|per|from)$/i.test(v))
+      .map(([label, value]) => ({ label, value }));
 
   const sections = [];
 
@@ -501,8 +616,8 @@ export function analyzeTenderClient(rawText) {
   } else {
     const s3Rows = cleanRows([
       ['Total Quantity', quantity],
-      ['Delivery Address', deliveryAddr],
-      ['Delivery Period', deliveryPeriod],
+      ['Delivery Address', validDeliveryAddr],
+      ['Delivery Period', validDeliveryPeriod],
     ]);
     if (s3Rows.length) {
       sections.push({
