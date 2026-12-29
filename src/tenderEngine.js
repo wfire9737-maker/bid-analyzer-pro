@@ -236,10 +236,49 @@ export function analyzeTenderClient(rawText) {
   const org = extractFirstMatch(sourceText, [/Organisation\s*Name\s*[:\s]+([^\n]+)/i]);
   const authority = [org, dept, ministry].filter(Boolean).join(', ') || extractFirstMatch(sourceText, [/Issuing\s*Authority\s*[:\s]+([^\n]+)/i]);
 
-  const location = extractFirstMatch(sourceText, [
+  const deliveryPeriod = extractFirstMatch(sourceText, [
+    /Delivery\s*Period\s*[:\s]+([^\n]+)/i,
+    /Delivery\s*Days\s*\n[^\n]*\s(\d+)\s*$/im,
+  ]);
+  const deliveryAddr = extractFirstMatch(sourceText, [
+    /Delivery\s*Address\s*[:\s]+([^\n]+)/i,
+    /Consignees?\/Reporting\s*Officer(?:\s*Address)?\s*[:\s]+([^\n]+)/i,
+    /Consignee\s*Address\s*[:\s]+([^\n]+)/i,
+  ]);
+
+  const pinAddress = extractFirstMatch(sourceText, [
+    /([A-Za-z0-9][A-Za-z0-9\s,.\-/()]{6,95},?\s*\b[1-8]\d{5}\b)/,
+  ]);
+
+  const indianState = extractFirstMatch(sourceText, [
+    /\b(Andhra\s+Pradesh|Arunachal\s+Pradesh|Assam|Bihar|Chhattisgarh|Goa|Gujarat|Haryana|Himachal\s+Pradesh|Jharkhand|Karnataka|Kerala|Madhya\s+Pradesh|Maharashtra|Manipur|Meghalaya|Mizoram|Nagaland|Odisha|Punjab|Rajasthan|Sikkim|Tamil\s+Nadu|Telangana|Tripura|Uttar\s+Pradesh|Uttarakhand|West\s+Bengal|Delhi|New\s+Delhi|Chandigarh|Puducherry|Jammu\s+and\s+Kashmir|Ladakh)\b/i,
+  ]);
+
+  const officeName = extractFirstMatch(sourceText, [
     /Office\s*Name\s*[:\s]+([^\n]+)/i,
-    /Location\s*[:\s]+([^\n]+)/i,
-  ]) || (ministry || 'India');
+  ]);
+  const explicitLocation = extractFirstMatch(sourceText, [
+    /\bLocation\s*[:\s]+([^\n]+)/i,
+    /\bPlace\s+of\s+(?:Delivery|Supply|Service)\s*[:\s]+([^\n]+)/i,
+  ]);
+
+  // Never use Ministry/Organisation (e.g. "Indian Army") as a geographic Location
+  const invalidLocRe = /^(ministry|department|indian\s+army|indian\s+navy|indian\s+air\s+force|n\/a|na|india|none|\*)$/i;
+  const cleanLocCandidate = (v) => {
+    if (!v) return '';
+    const s = String(v).replace(/\s+/g, ' ').replace(/^[•\-*:|]+|[•\-*:|]+$/g, '').trim();
+    if (!s || s.length < 3 || invalidLocRe.test(s)) return '';
+    if (/^(ministry\s+of|department\s+of)\b/i.test(s) && !/\b[1-8]\d{5}\b/.test(s)) return '';
+    return s;
+  };
+
+  const location =
+    cleanLocCandidate(explicitLocation) ||
+    cleanLocCandidate(deliveryAddr) ||
+    cleanLocCandidate(pinAddress) ||
+    cleanLocCandidate(officeName) ||
+    cleanLocCandidate(indianState) ||
+    'See Consignee section in PDF';
 
   const contact = extractAllEmails(sourceText) || extractFirstMatch(sourceText, [/Contact\s*Details\s*[:\s]+([^\n]+)/i]);
 
@@ -277,15 +316,6 @@ export function analyzeTenderClient(rawText) {
   const startupRelax = extractFirstMatch(sourceText, [/Startup\s*Relaxation[^:\n]*[:\s]+([^\n]+)/i]);
   const msePref = extractFirstMatch(sourceText, [/MSE\s*Purchase\s*Preference\s*[:\s]+([^\n]+)/i]);
   const miiPref = extractFirstMatch(sourceText, [/MII\s*Purchase\s*Preference\s*[:\s]+([^\n]+)/i]);
-
-  const deliveryPeriod = extractFirstMatch(sourceText, [
-    /Delivery\s*Period\s*[:\s]+([^\n]+)/i,
-    /Delivery\s*Days\s*\n[^\n]*\s(\d+)\s*$/im,
-  ]);
-  const deliveryAddr = extractFirstMatch(sourceText, [
-    /Consignee\/Reporting\s*Officer\s*[:\s]+([^\n]+)/i,
-    /Delivery\s*Address\s*[:\s]+([^\n]+)/i,
-  ]);
 
   const requiredStandards = extractFirstMatch(sourceText, [
     /Required\s*Standards\s*[:\s]+([^\n]+)/i,

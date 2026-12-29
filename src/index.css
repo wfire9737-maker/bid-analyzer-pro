@@ -1261,3 +1261,22 @@ body {
   font-size: 0.82rem;
   color: #475569;
 }
+
+/* Refined structured output polish */
+.ba-section-card {
+  border-left: 4px solid #2563eb;
+  overflow-x: auto;
+}
+
+.ba-table tbody tr:nth-child(even) .ba-row-val {
+  background: #f8fafc;
+}
+
+.ba-table tbody tr:hover td {
+  background: #eff6ff;
+}
+
+.ba-qa-item {
+  border-left: 3px solid #2563eb;
+  background: #f8fafc;
+}
