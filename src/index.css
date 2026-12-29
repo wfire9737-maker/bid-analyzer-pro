@@ -1356,3 +1356,21 @@ body {
   font-size: 0.82rem;
   color: #b91c1c;
 }
+
+.ba-link-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.ba-btn-link-open {
+  background: #ffffff;
+  border: 1px solid #2563eb;
+  color: #1d4ed8;
+  text-decoration: none;
+}
+
+.ba-btn-link-open:hover {
+  background: #eff6ff;
+}

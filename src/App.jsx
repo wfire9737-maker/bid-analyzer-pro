@@ -1154,18 +1154,28 @@ export default function App() {
                                 {lnk.url}
                               </a>
                             </div>
-                            <button
-                              type="button"
-                              className="ba-btn ba-btn-primary"
-                              disabled={state?.status === 'loading'}
-                              onClick={() => handleInspectLink(lnk)}
-                            >
-                              {state?.status === 'loading'
-                                ? 'Reading...'
-                                : state?.status === 'done'
-                                  ? 'Re-Inspect'
-                                  : 'Inspect Content'}
-                            </button>
+                            <div className="ba-link-actions">
+                              <a
+                                href={lnk.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="ba-btn ba-btn-link-open"
+                              >
+                                Open Direct Link
+                              </a>
+                              <button
+                                type="button"
+                                className="ba-btn ba-btn-primary"
+                                disabled={state?.status === 'loading'}
+                                onClick={() => handleInspectLink(lnk)}
+                              >
+                                {state?.status === 'loading'
+                                  ? 'Reading...'
+                                  : state?.status === 'done'
+                                    ? 'Re-Inspect'
+                                    : 'Inspect Content'}
+                              </button>
+                            </div>
                           </div>
                           {state?.status === 'done' && (
                             <div className="ba-link-preview">
